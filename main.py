@@ -168,6 +168,9 @@ COLLAGE_PATH = Path(__file__).resolve().parent / "apartments_collage_v3.png"
 APPROVED_GUESTS: Dict[int, Dict[str, Any]] = {}
 # Состояние загрузки видео администратором: {admin_user_id: apt_id}
 ADMIN_VIDEO_UPLOAD: Dict[int, str] = {}
+ADMIN_LINK_REPLY: Dict[int, Dict[str, Any]] = {}
+GUEST_FEEDBACK_PENDING: Dict[int, Dict[str, Any]] = {}
+YANDEX_REVIEWS_URL = "https://yandex.ru/maps/org/igosti/225686890487/reviews/"
 # Кэш загруженного токена коллажа
 _COLLAGE_TOKEN_CACHE: Optional[str] = None
 
@@ -1145,6 +1148,7 @@ def complete_signature(bot: MaxBotClient, user_id: int, session: Dict[str, Any],
         "phone": phone,
         "checkin_date": session["checkin_date"],
         "checkout_date": session["checkout_date"],
+        "booking_source": session.get("booking_source", ""),
     }
     USER_SESSIONS.pop(user_id, None)
 
@@ -1278,10 +1282,10 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                         "это сразу запустит проверку номера и ускорит возврат вашего залога!"
                     )
 
-                    buttons = [
-                        [{"type": "callback", "text": "🔑 Запросить ссылку на домофон/шлагбаум", "payload": f"req_intercom:{apt_id}"}],
-                        [{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{apt_id}"}],
-                    ]
+                    buttons = []
+                    if apt_id != "3":  # В Grand&Grand (б-р Ибрагимова, 90/2) заезд по инструкции, магниты в квартире
+                        buttons.append([{"type": "callback", "text": "🔑 Запросить ссылку на домофон/шлагбаум", "payload": f"req_intercom:{apt_id}"}])
+                    buttons.append([{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{apt_id}"}])
                     bot.send_message(
                         user_id=guest_id,
                         text="\n".join(msg_lines),
@@ -1327,6 +1331,8 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
             if str(user_id) in bookings:
                 bookings[str(user_id)]["checked_out"] = True
                 bookings[str(user_id)]["checked_out_at"] = datetime.now(UFA_TZ).strftime("%d.%m.%Y %H:%M")
+                bookings[str(user_id)]["review_due_ts"] = time.time() + 3600
+                bookings[str(user_id)]["review_sent"] = False
                 save_bookings(bookings)
             greeting = extract_greeting_name(rec.get("full_name", ""))
             bot.send_message(
@@ -1357,6 +1363,90 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     )
                 except Exception as exc:
                     logger.warning("Не удалось уведомить админа о выезде: %s", exc)
+            return
+        elif payload.startswith("review:rate:"):
+            parts = payload.split(":")
+            if len(parts) < 4 or not parts[3].isdigit():
+                return
+            apt_id = parts[2]
+            score = int(parts[3])
+            apt_info = APARTMENTS.get(apt_id, {})
+            apt_title = apt_info.get("title", apt_id)
+            bookings = load_bookings()
+            rec = bookings.get(str(user_id)) or APPROVED_GUESTS.get(user_id) or {}
+            if str(user_id) in bookings:
+                bookings[str(user_id)]["review_score"] = score
+                save_bookings(bookings)
+            if score >= 5:
+                GUEST_FEEDBACK_PENDING.pop(user_id, None)
+                src_name = rec.get("booking_source", "")
+                src_hint = f"в сервисе «{src_name}»" if src_name and src_name not in {"Напрямую", "Другой сервис"} else "в сервисе по бронированию"
+                bot.send_message(
+                    user_id=user_id,
+                    text=(
+                        "Отличного Вам дня! Если вам понравилось проживание и вы хотите поделиться впечатлениями об этом, "
+                        f"просьба оставить положительный отзыв {src_hint} либо в Яндексе:\n"
+                        f"{YANDEX_REVIEWS_URL} 😉👍\n\n"
+                        "Заранее благодарю! 🙏\n"
+                        "Если хотите сэкономить на проживании 😉 — в следующий раз можете звонить или написать мне напрямую для бронирования: "
+                        "89273379436 Владимир, а также сможете сами оставить заявку или забронировать любую квартиру на нашем сайте:\n"
+                        "http://igosti.ru\n\n"
+                        "До новых встреч! 🤝"
+                    ),
+                )
+                if ADMIN_USER_ID.isdigit():
+                    try:
+                        bot.send_message(
+                            user_id=int(ADMIN_USER_ID),
+                            text=(
+                                f"🌟 Гость поставил оценку 5/5!\n"
+                                f"• Квартира: {apt_title}\n"
+                                f"• Гость: {rec.get('full_name', f'user_id={user_id}')}\n"
+                                f"• Телефон: {rec.get('phone', '—')}\n"
+                                f"• Сервис: {src_name or '—'}\n"
+                                "Отправлена просьба оставить отзыв (сервис / Яндекс Карты) и контакты для прямой брони."
+                            ),
+                        )
+                    except Exception as exc:
+                        logger.warning("Не удалось уведомить админа об оценке 5: %s", exc)
+            else:
+                GUEST_FEEDBACK_PENDING[user_id] = {
+                    "apt_id": apt_id,
+                    "score": score,
+                    "full_name": rec.get("full_name", f"user_id={user_id}"),
+                    "phone": rec.get("phone", "—"),
+                    "booking_source": rec.get("booking_source", "—"),
+                    "dates": f"{rec.get('checkin_date', '—')} — {rec.get('checkout_date', '—')}",
+                }
+                bot.send_message(
+                    user_id=user_id,
+                    text=(
+                        f"Спасибо за честную оценку ({score}/5) — для нас важно это знать. 🙏\n\n"
+                        f"Подскажите, пожалуйста, что мы можем улучшить в «{apt_title}» для повышения уровня сервиса? "
+                        "Ваше сообщение прочитает лично руководитель Владимир, и мы постараемся всё исправить."
+                    ),
+                    buttons=[[{"type": "callback", "text": "Пропустить", "payload": "review:skip"}]],
+                )
+            return
+        elif payload == "review:skip":
+            fb = GUEST_FEEDBACK_PENDING.pop(user_id, None)
+            bot.send_message(user_id=user_id, text="Понял, спасибо за оценку! Будем рады видеть вас снова в iГости. 🙏")
+            if fb and ADMIN_USER_ID.isdigit():
+                try:
+                    apt_title = APARTMENTS.get(fb["apt_id"], {}).get("title", fb["apt_id"])
+                    bot.send_message(
+                        user_id=int(ADMIN_USER_ID),
+                        text=(
+                            f"📝 Гость поставил оценку {fb['score']}/5 (без комментария)\n"
+                            f"• Квартира: {apt_title}\n"
+                            f"• Гость: {fb['full_name']}\n"
+                            f"• Телефон: {fb['phone']}\n"
+                            f"• Сервис: {fb['booking_source']}\n"
+                            f"• Даты: {fb['dates']}"
+                        ),
+                    )
+                except Exception as exc:
+                    logger.warning("Не удалось уведомить админа о пропущенном отзыве: %s", exc)
             return
         elif payload.startswith("guest:late_checkout:"):
             apt_id = payload.split(":", 2)[2]
@@ -1397,7 +1487,41 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                         f"• Телефон: {guest_info.get('phone', '—')}\n"
                         f"• Даты: {guest_info.get('checkin_date', '—')} — {guest_info.get('checkout_date', '—')}"
                     ),
+                    buttons=[
+                        [{"type": "callback", "text": "📤 Отправить ссылку гостю", "payload": f"admin:send_link:{user_id}:{apt_id}"}],
+                    ],
                 )
+            return
+        elif payload.startswith("admin:send_link:"):
+            if not (ADMIN_USER_ID.isdigit() and str(user_id) == ADMIN_USER_ID):
+                return
+            parts = payload.split(":")
+            if len(parts) < 4 or not parts[2].isdigit():
+                return
+            target_guest_id = int(parts[2])
+            target_apt_id = parts[3]
+            apt_title = APARTMENTS.get(target_apt_id, {}).get("title", target_apt_id)
+            guest_info = APPROVED_GUESTS.get(target_guest_id) or load_bookings().get(str(target_guest_id)) or {}
+            guest_name = guest_info.get("full_name", f"user_id={target_guest_id}")
+            ADMIN_LINK_REPLY[user_id] = {
+                "guest_id": target_guest_id,
+                "apt_id": target_apt_id,
+                "guest_name": guest_name,
+            }
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    f"Вставьте и отправьте сюда ссылку на домофон/шлагбаум для гостя:\n"
+                    f"• {guest_name}\n"
+                    f"• Квартира: {apt_title}\n\n"
+                    "Следующее ваше сообщение бот автоматически перешлёт гостю в его чат."
+                ),
+                buttons=[[{"type": "callback", "text": "❌ Отмена", "payload": "admin:cancel_link"}]],
+            )
+            return
+        elif payload == "admin:cancel_link":
+            ADMIN_LINK_REPLY.pop(user_id, None)
+            bot.send_message(user_id=user_id, text="Отправка ссылки отменена.")
             return
         elif payload.startswith("admin:reject:"):
             guest_id = payload.split(":", 2)[2]
@@ -1507,6 +1631,33 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     )
                     return
 
+        if is_admin and user_id in ADMIN_LINK_REPLY and text:
+            if text.strip().lower() in {"/cancel", "отмена"}:
+                ADMIN_LINK_REPLY.pop(user_id, None)
+                bot.send_message(user_id=user_id, text="Отправка ссылки отменена.")
+                return
+            target = ADMIN_LINK_REPLY.pop(user_id)
+            apt_title = APARTMENTS.get(target["apt_id"], {}).get("title", target["apt_id"])
+            try:
+                bot.send_message(
+                    user_id=target["guest_id"],
+                    text=(
+                        f"🔑 Ваша свежая ссылка на домофон/шлагбаум ({apt_title}):\n\n"
+                        f"{text}\n\n"
+                        "Если ссылка перестанет работать через 24 часа — нажмите кнопку запроса ещё раз."
+                    ),
+                )
+                bot.send_message(
+                    user_id=user_id,
+                    text=f"✅ Ссылка отправлена гостю {target['guest_name']} ({apt_title}).",
+                )
+            except Exception as exc:
+                bot.send_message(
+                    user_id=user_id,
+                    text=f"⚠️ Не удалось отправить ссылку гостю {target['guest_name']}: {exc}",
+                )
+            return
+
         if is_admin and text.strip().lower() == "/help":
             bot.send_message(
                 user_id=user_id,
@@ -1585,6 +1736,34 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                 bot.send_message(user_id=user_id, text=f"Ошибка запроса замков TTLock: {exc}")
             return
 
+        if user_id in GUEST_FEEDBACK_PENDING and text and text.lower() not in {"/start", "старт", "начать", "договор"}:
+            fb = GUEST_FEEDBACK_PENDING.pop(user_id)
+            apt_title = APARTMENTS.get(fb["apt_id"], {}).get("title", fb["apt_id"])
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    "Спасибо, что написали! Ваше сообщение уже передано руководителю Владимиру. "
+                    "Обязательно учтём это, чтобы становиться лучше. Хорошего вам дня! 🙏"
+                ),
+            )
+            if ADMIN_USER_ID.isdigit():
+                try:
+                    bot.send_message(
+                        user_id=int(ADMIN_USER_ID),
+                        text=(
+                            f"⚠️ Отзыв гостя ({fb['score']}/5) — что улучшить:\n"
+                            f"• Квартира: {apt_title}\n"
+                            f"• Гость: {fb['full_name']}\n"
+                            f"• Телефон: {fb['phone']}\n"
+                            f"• Сервис: {fb['booking_source']}\n"
+                            f"• Даты: {fb['dates']}\n\n"
+                            f"Комментарий:\n{text}"
+                        ),
+                    )
+                except Exception as exc:
+                    logger.warning("Не удалось переслать отзыв админу: %s", exc)
+            return
+
         if text.lower() in {"/start", "старт", "начать", "договор", "отмена"}:
             start_apartment_menu(bot, user_id, sender.get("first_name", ""))
             return
@@ -1661,6 +1840,16 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
             dt = parse_date(text)
             if not dt:
                 bot.send_message(user_id=user_id, text="Неверный формат даты. Введите дату заезда в формате ДД.ММ.ГГГГ (например: 16.12.2026):")
+                return
+            today_ufa = datetime.now(UFA_TZ).date()
+            if dt.date() < today_ufa:
+                bot.send_message(
+                    user_id=user_id,
+                    text=(
+                        f"Ошибка: дата заезда ({dt.strftime('%d.%m.%Y')}) не может быть в прошлом "
+                        f"(сегодня {today_ufa.strftime('%d.%m.%Y')}). Укажите дату заезда сегодня или позже:"
+                    ),
+                )
                 return
             session["checkin_date"] = dt.strftime("%d.%m.%Y")
             if is_edit:
@@ -1746,8 +1935,38 @@ def checkout_reminder_loop(bot: MaxBotClient) -> None:
 
             bookings = load_bookings()
             changed = False
+            now_ts = time.time()
             for guest_id_str, rec in list(bookings.items()):
-                if rec.get("checked_out") or not guest_id_str.isdigit():
+                if not guest_id_str.isdigit():
+                    continue
+                if rec.get("checked_out"):
+                    due_ts = rec.get("review_due_ts")
+                    if due_ts and not rec.get("review_sent") and now_ts >= float(due_ts):
+                        guest_id = int(guest_id_str)
+                        apt_id = rec.get("apt_id", "")
+                        apt_title = APARTMENTS.get(apt_id, {}).get("title", "квартиры")
+                        greeting = extract_greeting_name(rec.get("full_name", ""))
+                        try:
+                            bot.send_message(
+                                user_id=guest_id,
+                                text=(
+                                    f"{greeting}, спасибо, что выбрали iГости! 🙏\n"
+                                    f"Будем очень благодарны, если оцените ваше проживание в «{apt_title}» от 1 до 5:"
+                                ),
+                                buttons=[
+                                    [
+                                        {"type": "callback", "text": "1", "payload": f"review:rate:{apt_id}:1"},
+                                        {"type": "callback", "text": "2", "payload": f"review:rate:{apt_id}:2"},
+                                        {"type": "callback", "text": "3", "payload": f"review:rate:{apt_id}:3"},
+                                        {"type": "callback", "text": "4", "payload": f"review:rate:{apt_id}:4"},
+                                        {"type": "callback", "text": "5 ⭐", "payload": f"review:rate:{apt_id}:5"},
+                                    ]
+                                ],
+                            )
+                            rec["review_sent"] = True
+                            changed = True
+                        except Exception as exc:
+                            logger.warning("Не удалось отправить запрос оценки гостю %s: %s", guest_id, exc)
                     continue
                 if rec.get("checkout_date") != today_str:
                     continue
