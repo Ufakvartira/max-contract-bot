@@ -84,14 +84,27 @@ APARTMENTS: Dict[str, Dict[str, str]] = {
     "4": {
         "title": "Черника",
         "address": "г. Уфа, ул. Пархоменко, д. 156А, кв. 4",
+        "checkin_time": "15:00",
+        "checkout_time": "13:00",
     },
     "5": {
         "title": "Оливка",
         "address": "г. Уфа, ул. Пархоменко, д. 156А, кв. 4",
+        "checkin_time": "15:00",
+        "checkout_time": "13:00",
     },
 }
 
 BOOKING_SOURCES = ["Авито", "Суточно.ру", "Островок", "Циан", "Напрямую", "Другой сервис"]
+
+
+def get_apt_times(apt_id: str) -> tuple[str, str]:
+    """Возвращает (checkin_time, checkout_time) для квартиры. Для 156А (4, 5) — 15:00 / 13:00."""
+    apt = APARTMENTS.get(str(apt_id), {})
+    return (
+        apt.get("checkin_time", LANDLORD["checkin_time"]),
+        apt.get("checkout_time", LANDLORD["checkout_time"]),
+    )
 
 logging.basicConfig(
     level=logging.INFO,
@@ -172,6 +185,8 @@ ADMIN_LINK_REPLY: Dict[int, Dict[str, Any]] = {}
 ADMIN_PAY_REPLY: Dict[int, Dict[str, Any]] = {}
 GUEST_AWAITING_PAYMENT: Dict[int, Dict[str, Any]] = {}
 GUEST_FEEDBACK_PENDING: Dict[int, Dict[str, Any]] = {}
+GUEST_SUPPORT_PENDING: Dict[int, Dict[str, Any]] = {}
+ADMIN_GUEST_REPLY: Dict[int, Dict[str, Any]] = {}
 YANDEX_REVIEWS_URL = "https://yandex.ru/maps/org/igosti/225686890487/reviews/"
 # Кэш загруженного токена коллажа
 _COLLAGE_TOKEN_CACHE: Optional[str] = None
@@ -351,13 +366,14 @@ def extract_greeting_name(full_name: str) -> str:
     return parts[0] if parts else "гость"
 
 
-def build_ttlock_period_ms(checkin_str: str, checkout_str: str) -> tuple[int, int, str, str]:
+def build_ttlock_period_ms(checkin_str: str, checkout_str: str, apt_id: str = "") -> tuple[int, int, str, str]:
     ci_dt = parse_date(checkin_str)
     co_dt = parse_date(checkout_str)
     if not ci_dt or not co_dt:
         raise ValueError("Некорректные даты заезда/выезда для TTLock")
-    ci_h, ci_m = map(int, LANDLORD["checkin_time"].split(":"))
-    co_h, co_m = map(int, LANDLORD["checkout_time"].split(":"))
+    ci_time, co_time = get_apt_times(apt_id)
+    ci_h, ci_m = map(int, ci_time.split(":"))
+    co_h, co_m = map(int, co_time.split(":"))
     start_dt = ci_dt.replace(hour=ci_h, minute=ci_m, tzinfo=UFA_TZ) - timedelta(minutes=TTLOCK_BEFORE_CHECKIN_MIN)
     end_dt = co_dt.replace(hour=co_h, minute=co_m, tzinfo=UFA_TZ) + timedelta(minutes=TTLOCK_AFTER_CHECKOUT_MIN)
     return (
@@ -374,6 +390,7 @@ def generate_guest_passcode_for_locks(
     full_name: str,
     checkin_str: str,
     checkout_str: str,
+    apt_id: str = "",
 ) -> tuple[str, str, str]:
     """Создаёт единый 4-значный код (последние 4 цифры телефона, либо случайный при отказе замка)."""
     digits = re.sub(r"\D", "", phone or "")
@@ -385,7 +402,7 @@ def generate_guest_passcode_for_locks(
         if rnd not in candidates:
             candidates.append(rnd)
 
-    start_ms, end_ms, start_label, end_label = build_ttlock_period_ms(checkin_str, checkout_str)
+    start_ms, end_ms, start_label, end_label = build_ttlock_period_ms(checkin_str, checkout_str, apt_id=apt_id)
     last_err: Optional[Exception] = None
     for code_candidate in candidates:
         all_ok = True
@@ -564,8 +581,8 @@ def build_contract_pdf(data: Dict[str, Any], out_path: Path, signed: bool = Fals
         [
             Paragraph("Заезд / Выезд:", table_label),
             Paragraph(
-                f"Заезд: {data['checkin_date']} с {LANDLORD['checkin_time']} &nbsp;|&nbsp; "
-                f"Выезд: {data['checkout_date']} до {LANDLORD['checkout_time']}",
+                f"Заезд: {data['checkin_date']} с {get_apt_times(data.get('apt_id', ''))[0]} &nbsp;|&nbsp; "
+                f"Выезд: {data['checkout_date']} до {get_apt_times(data.get('apt_id', ''))[1]}",
                 table_val,
             ),
         ],
@@ -603,8 +620,8 @@ def build_contract_pdf(data: Dict[str, Any], out_path: Path, signed: bool = Fals
                 f"1.1. Наймодатель предоставляет Нанимателю за плату во временное владение и пользование "
                 f"для временного проживания жилое помещение, расположенное по адресу: {apt['address']} "
                 f"(далее — «Квартира»), а Наниматель обязуется своевременно вносить плату и соблюдать условия договора.",
-                f"1.2. Срок найма: с {data['checkin_date']} (время заезда с {LANDLORD['checkin_time']}) "
-                f"по {data['checkout_date']} (расчётный час выезда до {LANDLORD['checkout_time']}).",
+                f"1.2. Срок найма: с {data['checkin_date']} (время заезда с {get_apt_times(data.get('apt_id', ''))[0]}) "
+                f"по {data['checkout_date']} (расчётный час выезда до {get_apt_times(data.get('apt_id', ''))[1]}).",
                 "1.3. Ранний заезд и поздний выезд согласовываются с Наймодателем заранее при наличии возможности.",
             ],
         ),
@@ -925,6 +942,8 @@ def start_apartment_menu(bot: MaxBotClient, user_id: int, first_name: str = "", 
         [{"type": "callback", "text": btn_labels.get(apt_id, apt["title"]), "payload": f"apt:{apt_id}"}]
         for apt_id, apt in APARTMENTS.items()
     ]
+    if not edit_mode:
+        buttons.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": "guest:ask_admin:0"}])
     collage_token = None if edit_mode else get_collage_token(bot)
     if collage_token:
         for delay in (0.0, 1.5, 3.0):
@@ -952,7 +971,7 @@ OFFER_FULL_TEXT = (
     "ПУБЛИЧНАЯ ОФЕРТА И СОГЛАСИЕ НА ОБРАБОТКУ ПЕРСОНАЛЬНЫХ ДАННЫХ\n\n"
     f"1. Оператор ПДн и Наймодатель: {LANDLORD['name']}, ИНН {LANDLORD['inn']}, тел. {LANDLORD['phone']}.\n"
     "2. Предмет оферты: заключение договора краткосрочного найма жилого помещения на условиях, "
-    "указанных в формируемом договоре (заезд с 14:00, выезд до 12:00, запрет курения и вечеринок, "
+    "указанных в формируемом договоре (время заезда и выезда указаны в договоре, запрет курения и вечеринок, "
     "режим тишины с 23:00 до 08:00). Акцептом оферты является нажатие кнопки согласия и подписание договора ПЭП в MAX.\n"
     "3. Персональные данные: ФИО, серия и номер паспорта, фото разворота паспорта, номер телефона, "
     "даты заезда/выезда и ID пользователя MAX.\n"
@@ -1014,8 +1033,8 @@ def show_confirmation(bot: MaxBotClient, user_id: int, session: Dict[str, Any]) 
         f"• ФИО гостя: {session['full_name']}\n"
         f"• Паспорт: {session.get('passport', '—')}\n"
         f"• Фото паспорта: {'прикреплено' if session.get('passport_photo_token') else 'не прикреплено'}\n"
-        f"• Дата заезда: {session['checkin_date']} (с {LANDLORD['checkin_time']})\n"
-        f"• Дата выезда: {session['checkout_date']} (до {LANDLORD['checkout_time']})\n"
+        f"• Дата заезда: {session['checkin_date']} (с {get_apt_times(session['apt_id'])[0]})\n"
+        f"• Дата выезда: {session['checkout_date']} (до {get_apt_times(session['apt_id'])[1]})\n"
         f"• Сервис бронирования: {session['booking_source']}\n"
         f"• Стоимость проживания: {session['price']} руб."
     )
@@ -1244,6 +1263,7 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                                 full_name=info.get("full_name", ""),
                                 checkin_str=info.get("checkin_date", ""),
                                 checkout_str=info.get("checkout_date", ""),
+                                apt_id=apt_id,
                             )
                             msg_lines.append(
                                 f"\n🔑 Ваш код от входной двери: {code_val}#\n"
@@ -1290,6 +1310,7 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     if apt_id != "3":  # В Grand&Grand (б-р Ибрагимова, 90/2) заезд по инструкции, магниты в квартире
                         buttons.append([{"type": "callback", "text": "🔑 Запросить ссылку на домофон/шлагбаум", "payload": f"req_intercom:{apt_id}"}])
                     buttons.append([{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{apt_id}"}])
+                    buttons.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id}"}])
                     bot.send_message(
                         user_id=guest_id,
                         text="\n".join(msg_lines),
@@ -1472,6 +1493,60 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                         f"• Дата выезда: {rec.get('checkout_date', '—')}"
                     ),
                 )
+            return
+        elif payload.startswith("guest:ask_admin:"):
+            apt_id = payload.split(":", 2)[2]
+            guest_info = APPROVED_GUESTS.get(user_id) or load_bookings().get(str(user_id)) or {}
+            GUEST_SUPPORT_PENDING[user_id] = {
+                "apt_id": apt_id,
+                "full_name": guest_info.get("full_name", f"user_id={user_id}"),
+                "phone": guest_info.get("phone", "—"),
+                "dates": f"{guest_info.get('checkin_date', '—')} — {guest_info.get('checkout_date', '—')}",
+            }
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    "Напишите ваш вопрос одним сообщением (текст, фото или файл) — "
+                    "мы сразу передадим его администратору Владимиру.\n\n"
+                    f"📞 На экстренный случай / для звонка: {LANDLORD['phone']} (Владимир)"
+                ),
+                buttons=[[{"type": "callback", "text": "❌ Отмена", "payload": "guest:cancel_ask"}]],
+            )
+            return
+        elif payload == "guest:cancel_ask":
+            GUEST_SUPPORT_PENDING.pop(user_id, None)
+            bot.send_message(user_id=user_id, text="Обращение отменено. Если появятся вопросы — мы на связи!")
+            return
+        elif payload.startswith("admin:reply_guest:"):
+            if not (ADMIN_USER_ID.isdigit() and str(user_id) == ADMIN_USER_ID):
+                return
+            parts = payload.split(":")
+            if len(parts) < 4 or not parts[2].isdigit():
+                return
+            target_guest_id = int(parts[2])
+            target_apt_id = parts[3]
+            apt_title = APARTMENTS.get(target_apt_id, {}).get("title", target_apt_id)
+            guest_info = APPROVED_GUESTS.get(target_guest_id) or load_bookings().get(str(target_guest_id)) or {}
+            guest_name = guest_info.get("full_name", f"user_id={target_guest_id}")
+            ADMIN_GUEST_REPLY[user_id] = {
+                "guest_id": target_guest_id,
+                "apt_id": target_apt_id,
+                "guest_name": guest_name,
+            }
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    f"Напишите ответ для гостя:\n"
+                    f"• {guest_name}\n"
+                    f"• Квартира: {apt_title}\n\n"
+                    "Следующее ваше сообщение (текст, фото или файл) бот перешлёт гостю прямо в чат."
+                ),
+                buttons=[[{"type": "callback", "text": "❌ Отмена", "payload": "admin:cancel_reply"}]],
+            )
+            return
+        elif payload == "admin:cancel_reply":
+            ADMIN_GUEST_REPLY.pop(user_id, None)
+            bot.send_message(user_id=user_id, text="Ответ гостю отменён.")
             return
         elif payload.startswith("req_intercom:"):
             apt_id = payload.split(":", 1)[1]
@@ -1780,6 +1855,91 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     except Exception as exc:
                         logger.warning("Не удалось переслать чек админу: %s", exc)
                 return
+
+        if is_admin and user_id in ADMIN_GUEST_REPLY:
+            if text.strip().lower() in {"/cancel", "отмена"}:
+                ADMIN_GUEST_REPLY.pop(user_id, None)
+                bot.send_message(user_id=user_id, text="Ответ гостю отменён.")
+                return
+            att = next((a for a in attachments if a.get("type") in {"image", "file"}), None)
+            if not text and not att:
+                bot.send_message(user_id=user_id, text="Отправьте текст, фото или файл для ответа гостю (или нажмите «Отмена»).")
+                return
+            target = ADMIN_GUEST_REPLY.pop(user_id)
+            t_apt_id = target.get("apt_id", "0")
+            apt_title = APARTMENTS.get(t_apt_id, {}).get("title", "без привязки к квартире" if t_apt_id == "0" else t_apt_id)
+            reply_text = (
+                f"💬 Ответ от администратора (Владимир):\n\n{text}"
+                if text
+                else "💬 Ответ от администратора (Владимир):"
+            )
+            more_btn = [[{"type": "callback", "text": "💬 Задать ещё вопрос", "payload": f"guest:ask_admin:{t_apt_id}"}]]
+            try:
+                if att and (att.get("payload") or {}).get("token"):
+                    bot.send_message(
+                        user_id=target["guest_id"],
+                        text=reply_text,
+                        file_token=att["payload"]["token"],
+                        media_type=att.get("type", "image"),
+                        buttons=more_btn,
+                    )
+                else:
+                    bot.send_message(user_id=target["guest_id"], text=reply_text, buttons=more_btn)
+                bot.send_message(user_id=user_id, text=f"✅ Ответ отправлен гостю {target['guest_name']} ({apt_title}).")
+            except Exception as exc:
+                bot.send_message(user_id=user_id, text=f"⚠️ Не удалось отправить ответ гостю: {exc}")
+            return
+
+        if user_id in GUEST_SUPPORT_PENDING:
+            if text.strip().lower() in {"/cancel", "отмена"}:
+                GUEST_SUPPORT_PENDING.pop(user_id, None)
+                bot.send_message(user_id=user_id, text="Обращение отменено.")
+                return
+            att = next((a for a in attachments if a.get("type") in {"image", "file"}), None)
+            if not text and not att:
+                bot.send_message(user_id=user_id, text="Пожалуйста, напишите ваш вопрос текстом или приложите фото/файл.")
+                return
+            sinfo = GUEST_SUPPORT_PENDING.pop(user_id)
+            apt_id = sinfo.get("apt_id", "0")
+            apt_info = APARTMENTS.get(apt_id, {})
+            apt_label = f"{apt_info['title']} ({apt_info.get('address', '')})" if apt_info else "не выбрана"
+            sender_uname = sender.get("username")
+            uname_label = f"@{sender_uname}" if sender_uname else "—"
+            sender_full = f"{sender.get('first_name', '')} {sender.get('last_name', '')}".strip()
+            display_name = sinfo.get("full_name", "")
+            if not display_name or display_name.startswith("user_id="):
+                display_name = sender_full or f"user_id={user_id}"
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    "Ваш вопрос передан администратору Владимиру! Он ответит прямо сюда в этот чат.\n"
+                    f"📞 На экстренный случай / для звонка: {LANDLORD['phone']} (Владимир)"
+                ),
+            )
+            if ADMIN_USER_ID.isdigit():
+                card = (
+                    f"💬 Вопрос от гостя!\n"
+                    f"• Квартира: {apt_label}\n"
+                    f"• ФИО: {display_name}\n"
+                    f"• Username: {uname_label}\n"
+                    f"• Телефон: {sinfo.get('phone', '—')}\n\n"
+                    f"Сообщение:\n{text or '(фото/файл без текста)'}"
+                )
+                reply_btns = [[{"type": "callback", "text": "↩️ Ответить гостю", "payload": f"admin:reply_guest:{user_id}:{apt_id}"}]]
+                try:
+                    if att and (att.get("payload") or {}).get("token"):
+                        bot.send_message(
+                            user_id=int(ADMIN_USER_ID),
+                            text=card,
+                            file_token=att["payload"]["token"],
+                            media_type=att.get("type", "image"),
+                            buttons=reply_btns,
+                        )
+                    else:
+                        bot.send_message(user_id=int(ADMIN_USER_ID), text=card, buttons=reply_btns)
+                except Exception as exc:
+                    logger.warning("Не удалось переслать вопрос гостя админу: %s", exc)
+            return
 
         if is_admin and user_id in ADMIN_LINK_REPLY and text:
             if text.strip().lower() in {"/cancel", "отмена"}:
@@ -2124,14 +2284,19 @@ def checkout_reminder_loop(bot: MaxBotClient) -> None:
                 apt_id = rec.get("apt_id", "")
                 apt_title = APARTMENTS.get(apt_id, {}).get("title", "квартиры")
                 greeting = extract_greeting_name(rec.get("full_name", ""))
+                _, co_time = get_apt_times(apt_id)
+                co_h, co_m = map(int, co_time.split(":"))
+                apt_late_minutes = co_h * 60 + co_m + 5
+                apt_late_str = f"{apt_late_minutes // 60:02d}:{apt_late_minutes % 60:02d}"
+                apt_rem_minutes = max(0, co_h * 60 + co_m - 90)  # 10:30 для выезда 12:00, 11:30 для выезда 13:00
                 magnets_note = " и не забудьте оставить магниты в квартире" if apt_id == "3" else ""
 
-                if not rec.get("reminded_morning") and rem_minutes <= now_minutes < late_minutes:
+                if not rec.get("reminded_morning") and apt_rem_minutes <= now_minutes < apt_late_minutes:
                     try:
                         bot.send_message(
                             user_id=guest_id,
                             text=(
-                                f"Доброе утро, {greeting}! Напоминаем, что выезд из «{apt_title}» сегодня до 12:00.\n"
+                                f"Доброе утро, {greeting}! Напоминаем, что выезд из «{apt_title}» сегодня до {co_time}.\n"
                                 f"Пожалуйста, проверьте личные вещи, вынесите мусор{magnets_note} и закройте дверь.\n\n"
                                 "🔐 Как только освободите квартиру — нажмите кнопку «✅ Я выехал» ниже: "
                                 "это сразу запустит проверку номера и ускорит возврат вашего залога!"
@@ -2146,7 +2311,7 @@ def checkout_reminder_loop(bot: MaxBotClient) -> None:
                     except Exception as exc:
                         logger.warning("Не удалось отправить утреннее напоминание гостю %s: %s", guest_id, exc)
 
-                elif not rec.get("reminded_late") and now_minutes >= late_minutes:
+                elif not rec.get("reminded_late") and now_minutes >= apt_late_minutes:
                     try:
                         bot.send_message(
                             user_id=guest_id,
@@ -2163,7 +2328,7 @@ def checkout_reminder_loop(bot: MaxBotClient) -> None:
                             bot.send_message(
                                 user_id=int(ADMIN_USER_ID),
                                 text=(
-                                    f"⚠️ Гость ещё не нажал «Я выехал» (после 12:05):\n"
+                                    f"⚠️ Гость ещё не нажал «Я выехал» (после {apt_late_str}):\n"
                                     f"• Квартира: {apt_title}\n"
                                     f"• Гость: {rec.get('full_name', '')}\n"
                                     f"• Телефон: {rec.get('phone', '—')}"
