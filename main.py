@@ -275,6 +275,123 @@ def normalize_email(raw_text: str) -> Optional[str]:
     return None
 
 
+
+def _find_coupon_font(bold: bool = False) -> Optional[str]:
+    candidates = (
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        ]
+        if bold
+        else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        ]
+    )
+    for c in candidates:
+        if Path(c).exists():
+            return c
+    return None
+
+
+def generate_discount_coupon_png(guest_name: str, out_path: Path) -> Optional[Path]:
+    """Генерирует именной купон PNG (1200x640) на скидку 10% для гостя, поставившего оценку 5/5."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        logger.warning("Pillow не установлен — купон-картинка пропущена (установите Pillow из requirements.txt).")
+        return None
+
+    bold_path = _find_coupon_font(bold=True)
+    reg_path = _find_coupon_font(bold=False)
+    if not bold_path or not reg_path:
+        logger.warning("Не найден кириллический TTF-шрифт для генерации купона.")
+        return None
+
+    W, H = 1200, 640
+    img = Image.new("RGB", (W, H), "#0F172A")
+    draw = ImageDraw.Draw(img)
+
+    for y in range(H):
+        t = y / (H - 1)
+        r = int(15 + (17 - 15) * t)
+        g = int(23 + (74 - 23) * t)
+        b = int(42 + (70 - 42) * t)
+        draw.line([(0, y), (W, y)], fill=(r, g, b))
+
+    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    od.ellipse([W - 360, -140, W + 140, 360], fill=(245, 197, 99, 28))
+    od.ellipse([-180, H - 300, 280, H + 160], fill=(245, 197, 99, 22))
+    od.rounded_rectangle([36, 36, W - 36, H - 36], radius=28, outline=(245, 197, 99, 190), width=3)
+    od.rounded_rectangle([50, 50, W - 50, H - 50], radius=22, outline=(245, 197, 99, 70), width=1)
+    img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+    draw = ImageDraw.Draw(img)
+
+    for cx in (36, W - 36):
+        draw.ellipse([cx - 22, H // 2 - 22, cx + 22, H // 2 + 22], fill="#0B1220")
+
+    f_badge = ImageFont.truetype(bold_path, 22)
+    f_big = ImageFont.truetype(bold_path, 92)
+    f_sub = ImageFont.truetype(bold_path, 26)
+    f_desc = ImageFont.truetype(reg_path, 24)
+    f_code = ImageFont.truetype(bold_path, 30)
+    f_foot = ImageFont.truetype(reg_path, 22)
+
+    greeting_line = f"{guest_name}, вы лучший гость!"
+    name_size = 34
+    f_name = ImageFont.truetype(bold_path, name_size)
+    while name_size > 22:
+        bb_n = draw.textbbox((0, 0), greeting_line, font=f_name)
+        if (bb_n[2] - bb_n[0]) <= 1020:
+            break
+        name_size -= 2
+        f_name = ImageFont.truetype(bold_path, name_size)
+
+    def draw_centered(y_pos: float, txt: str, font_obj: Any, fill_color: str) -> None:
+        bb = draw.textbbox((0, 0), txt, font=font_obj)
+        tw = bb[2] - bb[0]
+        draw.text(((W - tw) / 2, y_pos), txt, font=font_obj, fill=fill_color)
+
+    badge = "iГОСТИ  •  УФА"
+    bb_b = draw.textbbox((0, 0), badge, font=f_badge)
+    bw = (bb_b[2] - bb_b[0]) + 48
+    bh = 44
+    bx0 = (W - bw) / 2
+    by0 = 76
+    draw.rounded_rectangle([bx0, by0, bx0 + bw, by0 + bh], radius=22, fill="#F5C563")
+    draw.text((bx0 + 24, by0 + 10), badge, font=f_badge, fill="#0F172A")
+
+    draw_centered(148, "СКИДКА 10%", f_big, "#F5C563")
+    draw_centered(258, "НА СЛЕДУЮЩЕЕ ПРЯМОЕ БРОНИРОВАНИЕ", f_sub, "#E2E8F0")
+
+    for x in range(110, W - 110, 22):
+        draw.line([(x, 318), (min(x + 12, W - 110), 318)], fill="#64748B", width=2)
+
+    draw_centered(346, greeting_line, f_name, "#FFFFFF")
+    draw_centered(396, "Спасибо за вашу высокую оценку 5 / 5 ★", f_desc, "#CBD5E1")
+
+    code_txt = "ПРОСТО ПОКАЖИТЕ ЭТОТ КУПОН"
+    cb = draw.textbbox((0, 0), code_txt, font=f_code)
+    cw = (cb[2] - cb[0]) + 72
+    ch = 64
+    cx0 = (W - cw) / 2
+    cy0 = 452
+    draw.rounded_rectangle([cx0, cy0, cx0 + cw, cy0 + ch], radius=14, fill="#1E293B", outline="#F5C563", width=2)
+    draw.text((cx0 + 36, cy0 + 16), code_txt, font=f_code, fill="#FDE68A")
+
+    draw_centered(536, "ПРЯМАЯ БРОНЬ БЕЗ КОМИССИЙ:", ImageFont.truetype(bold_path, 16), "#CBD5E1")
+    draw_centered(560, "igosti.ru   •   8 927 337-94-36 (Владимир)", ImageFont.truetype(bold_path, 24), "#F5C563")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path, format="PNG")
+    return out_path
+
+
 def load_apartment_videos() -> Dict[str, List[Dict[str, str]]]:
     if not VIDEOS_DB_PATH.exists():
         return {}
@@ -1512,6 +1629,49 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                 GUEST_FEEDBACK_PENDING.pop(user_id, None)
                 src_name = rec.get("booking_source", "")
                 src_hint = f"в сервисе «{src_name}»" if src_name and src_name not in {"Напрямую", "Другой сервис"} else "в сервисе по бронированию"
+                guest_greeting = extract_greeting_name(rec.get("full_name", ""))
+                if not guest_greeting or guest_greeting == "гость":
+                    guest_greeting = (user.get("first_name") or "").strip() or "Дорогой гость"
+                if str(user_id) in bookings:
+                    bookings[str(user_id)]["coupon_issued"] = True
+                    save_bookings(bookings)
+
+                coupon_path = OUTPUT_DIR / f"coupon_{user_id}_{int(time.time())}.png"
+                generated_coupon = None
+                try:
+                    generated_coupon = generate_discount_coupon_png(guest_greeting, coupon_path)
+                except Exception as exc:
+                    logger.warning("Ошибка генерации купона: %s", exc)
+
+                coupon_caption = (
+                    f"{guest_greeting}, Вы лучший гость! 🙏\n"
+                    "Спасибо за высокую оценку 5/5 — дарим вам именной купон на скидку 10% на следующую прямую бронь!"
+                )
+                if generated_coupon and generated_coupon.exists():
+                    try:
+                        ctoken = bot.upload_image(generated_coupon)
+                        for delay in (0.0, 1.5, 3.0):
+                            if delay:
+                                time.sleep(delay)
+                            try:
+                                bot.send_message(
+                                    user_id=user_id,
+                                    text=coupon_caption,
+                                    file_token=ctoken,
+                                    media_type="image",
+                                )
+                                break
+                            except requests.HTTPError as exc:
+                                err_text = exc.response.text if exc.response is not None else str(exc)
+                                if "attachment.not.ready" in err_text:
+                                    continue
+                                raise
+                    except Exception as exc:
+                        logger.warning("Не удалось отправить купон-картинку гостю %s: %s", user_id, exc)
+                        bot.send_message(user_id=user_id, text=coupon_caption)
+                else:
+                    bot.send_message(user_id=user_id, text=coupon_caption)
+
                 bot.send_message(
                     user_id=user_id,
                     text=(
@@ -1519,9 +1679,10 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                         f"просьба оставить положительный отзыв {src_hint} либо в Яндексе:\n"
                         f"{YANDEX_REVIEWS_URL} 😉👍\n\n"
                         "Заранее благодарю! 🙏\n"
-                        "Если хотите сэкономить на проживании 😉 — в следующий раз можете звонить или написать мне напрямую для бронирования: "
-                        "89273379436 Владимир, а также сможете сами оставить заявку или забронировать любую квартиру на нашем сайте:\n"
-                        "http://igosti.ru\n\n"
+                        "Чтобы воспользоваться скидкой 10% в следующий раз — просто пришлите этот купон при прямой брони!\n\n"
+                        "🌐 ЗАБРОНИРОВАТЬ НАПРЯМУЮ (без комиссий):\n"
+                        "👉 http://igosti.ru\n"
+                        "📞 Или по телефону: 89273379436 (Владимир)\n\n"
                         "До новых встреч! 🤝"
                     ),
                 )
@@ -1535,7 +1696,8 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                                 f"• Гость: {rec.get('full_name', f'user_id={user_id}')}\n"
                                 f"• Телефон: {rec.get('phone', '—')}\n"
                                 f"• Сервис: {src_name or '—'}\n"
-                                "Отправлена просьба оставить отзыв (сервис / Яндекс Карты) и контакты для прямой брони."
+                                "• Выдан именной купон 10%\n"
+                                "Отправлен именной купон, просьба об отзыве (сервис / Яндекс Карты) и контакты для прямой брони."
                             ),
                         )
                     except Exception as exc:
