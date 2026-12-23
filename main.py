@@ -155,6 +155,9 @@ BOTHELP_GUIDE_URLS: Dict[str, str] = {
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data" if Path("/app/data").exists() else "./data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 VIDEOS_DB_PATH = DATA_DIR / "videos.json"
+TRASH_VIDEOS_DB_PATH = DATA_DIR / "trash_videos.json"
+AFISHA_DB_PATH = DATA_DIR / "afisha.json"
+SIGHTS_DB_PATH = DATA_DIR / "sights.json"
 BOOKINGS_DB_PATH = DATA_DIR / "bookings.json"
 CONTRACTS_DIR = DATA_DIR / "contracts"
 CONTRACTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -188,6 +191,9 @@ COLLAGE_PATH = Path(__file__).resolve().parent / "apartments_collage_v3.png"
 APPROVED_GUESTS: Dict[int, Dict[str, Any]] = {}
 # Состояние загрузки видео администратором: {admin_user_id: apt_id}
 ADMIN_VIDEO_UPLOAD: Dict[int, str] = {}
+ADMIN_AFISHA_EDIT: Dict[int, bool] = {}
+ADMIN_SIGHT_UPLOAD: Dict[int, bool] = {}
+ADMIN_TRASH_UPLOAD: Dict[int, str] = {}
 ADMIN_LINK_REPLY: Dict[int, Dict[str, Any]] = {}
 ADMIN_PAY_REPLY: Dict[int, Dict[str, Any]] = {}
 GUEST_AWAITING_PAYMENT: Dict[int, Dict[str, Any]] = {}
@@ -392,6 +398,306 @@ def generate_discount_coupon_png(guest_name: str, out_path: Path) -> Optional[Pa
     return out_path
 
 
+TRASH_GROUP_BY_APT: Dict[str, str] = {
+    "1": "zh",
+    "2": "zh",
+    "3": "grand",
+    "4": "a",
+    "5": "a",
+}
+
+TRASH_GROUP_LABELS: Dict[str, str] = {
+    "zh": "156Ж (Жквартира и Жстудия)",
+    "grand": "Grand&Grand (Ибрагимова, 90/2)",
+    "a": "156А (Черника и Оливка)",
+}
+
+
+def load_trash_videos() -> Dict[str, str]:
+    if not TRASH_VIDEOS_DB_PATH.exists():
+        return {}
+    try:
+        data = json.loads(TRASH_VIDEOS_DB_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_trash_videos(data: Dict[str, str]) -> None:
+    TRASH_VIDEOS_DB_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def build_faq_text(topic: str, apt_id: str) -> str:
+    apt_title = APARTMENTS.get(apt_id, {}).get("title", "квартиры")
+    if topic == "wifi":
+        if apt_id == "3":
+            return (
+                f"📶 Wi-Fi — «{apt_title}»\n\n"
+                "• Сеть: Vozduh\n"
+                "• Пароль: 6n5b4v3c2x1z\n\n"
+                "Также в квартире есть QR-код для быстрого подключения."
+            )
+        return (
+            f"📶 Wi-Fi — «{apt_title}»\n\n"
+            "• Сеть: vozduh\n"
+            "• Пароль: 6y5t4r3e2w1q"
+        )
+
+    if topic == "parking":
+        if apt_id == "3":
+            return (
+                f"🅿️ Парковка и въезд — «{apt_title}» (Ибрагимова, 90/2)\n\n"
+                "• Подъедьте к шлагбауму, нажмите кнопку «Секция А» и скажите: «На заселение в 476 кв.».\n"
+                "• В подъезде нажмите кнопку «Консьерж» и скажите: «На заселение в 476 кв.».\n"
+                "• В квартире вас ждёт магнит от шлагбаума и домофона — не забудьте оставить его при выезде!"
+            )
+        if apt_id in {"1", "2"}:
+            return (
+                f"🅿️ Парковка и въезд — «{apt_title}» (Пархоменко, 156Ж)\n\n"
+                "• Въезд в ЖК — по 24-часовой ссылке от администратора: подъедьте к шлагбауму, перейдите по ссылке и нажмите на замочек.\n"
+                "• Если нужна свежая ссылка — нажмите «🔑 Запросить ссылку на шлагбаум».\n"
+                "• Ближе к дому установлены болларды (выдвижные столбы) — через них проезда нет. Паркуйтесь на любом свободном месте без ограничений и дойдите пешком до самого конца дома (последний подъезд)."
+            )
+        return (
+            f"🅿️ Парковка и въезд — «{apt_title}» (Пархоменко, 156А)\n\n"
+            "• Въезд в ЖК — по 24-часовой ссылке от администратора: подъедьте к шлагбауму, перейдите по ссылке и нажмите на замочек.\n"
+            "• Если нужна свежая ссылка — нажмите «🔑 Запросить ссылку на шлагбаум».\n"
+            "• Парковка общественная — можно занимать любое свободное место, где нет ограничений."
+        )
+
+    if topic == "appliances":
+        iron_line = (
+            "• Утюг и гладильная доска: в шкафу внутри квартиры."
+            if apt_id == "3"
+            else "• Утюг и гладильная доска: в общем шкафу в коридоре."
+        )
+        coffee_block = ""
+        if apt_id in {"1", "2", "3"}:
+            coffee_block = (
+                "\n\n☕ Кофеварка Kitfort KT-728 (капельная):\n"
+                "1. Залейте воду комнатной температуры в резервуар (не выше отметки MAX; не заливайте горячую воду или молоко).\n"
+                "2. Поставьте воронку с фильтром (ручка в углубление) и насыпьте молотый кофе (~1 ч. л. с горкой на чашку 130 мл).\n"
+                "3. Закройте крышку, поставьте кофейник на платформу и нажмите «Пуск/Стоп».\n"
+                "4. Через ~1 мин после того как кофе перестанет капать — можно разливать. Подогрев работает ~40 минут, затем кофеварка выключится сама."
+            )
+        return (
+            f"📺 Техника и быт — «{apt_title}»\n\n"
+            "🧺 Стиральная машина (внизу): рядом стоит контейнер с гелем и мерным стаканчиком — залейте гель (или засыпьте свой порошок) и положите стаканчик прямо в барабан с бельём.\n\n"
+            "🌬 Сушильная машина (сверху): перед запуском проверьте, что резервуар для воды пуст (он находится там же, где лоток для порошка у стиральной машины — потяните на себя, вылейте воду и вставьте обратно). "
+            "Оптимальный режим: «Сушка в шкаф», уровень сушки — 3-я шкала (время окончания отобразится на дисплее).\n\n"
+            "🔥 Варочная панель: если не включается — возможно, включена защита от детей. Зажмите и удерживайте кнопку «замочек»/«ключик» до звукового сигнала.\n\n"
+            "• Фен: в тумбочке под раковиной в ванной.\n"
+            f"{iron_line}\n"
+            "• Горячая вода / бойлер: если отключили горячую воду и нужен бойлер — напишите администратору."
+            f"{coffee_block}"
+        )
+
+    if topic == "trash":
+        if apt_id == "3":
+            return (
+                f"🗑 Мусорные контейнеры — «{apt_title}»\n\n"
+                "При выходе из подъезда поверните налево — контейнеры расположены рядом с домом.\n"
+                "Большая просьба не оставлять мусор и пищу в квартире после выезда 🙏"
+            )
+        if apt_id in {"1", "2"}:
+            return (
+                f"🗑 Мусорные контейнеры — «{apt_title}»\n\n"
+                "Выйдите из подъезда и пройдите направо вдоль дома мимо парковки — за углом крытая контейнерная площадка.\n"
+                "Большая просьба не оставлять мусор после выезда 🙏"
+            )
+        return (
+            f"🗑 Мусорные контейнеры — «{apt_title}»\n\n"
+            "При выходе из подъезда поверните налево к контейнерной площадке "
+            "(можно также выйти с другой стороны и пройти направо через калитку — подходит магнит от квартиры).\n"
+            "Большая просьба не оставлять мусор после выезда 🙏"
+        )
+    return ""
+
+
+
+DEFAULT_UFA_AFISHA = (
+    "🎭 Куда сходить в Уфе — актуальная подборка iГости\n\n"
+    "🎄 Праздничные программы:\n"
+    "• Деревня Деда Мороза (парк Millennium, Дёма) — сеансы 13:00, 16:00 и 19:00, от 400–650 ₽ (0+).\n"
+    "• Ледовое шоу «Тайна семьи Деда Мороза» (Дворец спорта) — 3 января, от 750 ₽.\n"
+    "• Сказки в театрах (2–4 января): «Буратино-Remake» (Театр им. Гафури), «Летучий корабль» (Театр оперы и балета), «Дед Мороз и школа богатырей» (ГКЗ «Башкортостан»), от 300–500 ₽.\n\n"
+    "🎮 VR-клубы и арены:\n"
+    "• ZAGA-GAME (ТДК «Гостиный двор») — до 10 игроков, дети от 6 лет, от 400 ₽/чел.\n"
+    "• WARPOINT (ул. Свердлова, 90) — командные игры 5×5 до 10 чел., от 8 лет, от 900 ₽/чел.\n"
+    "• VR HAB (ул. Новожёнова, 9/2) — арена до 16 чел. с зоной отдыха, от 700 ₽/чел.\n\n"
+    "🎳 Игровые центры и боулинг:\n"
+    "• TeikaBoom (ТРЦ «Планета», ул. Энтузиастов, 20) — боулинг, батуты, лабиринты.\n"
+    "• «Мегаполис» (ул. Менделеева, 137) — боулинг, автоматы, кино.\n"
+    "• «Весёлый Роджер» (парк Якутова) — боулинг, автоматы и прогулка по парку.\n\n"
+    "🧖 Бани и тёплые бассейны:\n"
+    "• «Уфимские бани» (б-р Ибрагимова, 88, ТЦ «Три кита», 2 эт. — совсем рядом с квартирами!) — "
+    "большая парная, купель, джакузи, ресторан. Пн, ср–пт 12:00–24:00; вт (женский день), сб–вс 10:00–24:00.\n"
+    "• «Малина» (ул. Герцена, 53А) — парные, бассейн, бильярд (800–2 600 ₽/час).\n"
+    "• «Свояк» (ул. Энтузиастов, 3) — 5 залов, крытый бассейн, бильярд (1 000–1 800 ₽/час).\n"
+    "• За городом: «Берлога» (Кармаскалинский р-н), «Два Озера» (Нагаево), «Близкий круг» (Чесноковка).\n\n"
+    "🎟 Все концерты, кино, театры и билеты на ваши даты:\n"
+    "https://afisha.yandex.ru/ufa\n\n"
+    "Если нужна рекомендация под ваш вкус или время — нажмите «💬 Задать вопрос администратору»!"
+)
+
+UPSELL_SERVICES: Dict[str, str] = {
+    "early_late": "⏰ Ранний заезд / поздний выезд",
+    "extend": "📅 Продлить проживание",
+    "cleaning": "🧹 Доп. уборка / смена белья",
+    "highchair": "🪑 Детский стульчик для кормления",
+    "slippers": "🥿 Тапочки — 100 ₽",
+    "dental": "🪥 Зубной набор — 50 ₽",
+}
+
+
+
+def load_afisha_text() -> str:
+    if AFISHA_DB_PATH.exists():
+        try:
+            data = json.loads(AFISHA_DB_PATH.read_text(encoding="utf-8"))
+            txt = (data.get("text") or "").strip() if isinstance(data, dict) else ""
+            if txt:
+                return txt
+        except Exception:
+            pass
+    return DEFAULT_UFA_AFISHA
+
+
+def save_afisha_text(text: str) -> None:
+    AFISHA_DB_PATH.write_text(json.dumps({"text": text}, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def build_upsell_rows(apt_id: str) -> List[List[Dict[str, str]]]:
+    return [
+        [{"type": "callback", "text": label, "payload": f"upsell:{key}:{apt_id}"}]
+        for key, label in UPSELL_SERVICES.items()
+    ]
+
+
+
+
+DEFAULT_UFA_SIGHTS = (
+    "📸 Главные достопримечательности Уфы\n\n"
+    "1. Парк им. И. Якутова (рядом с квартирами!) — озеро, прогулочные аллеи и семейный отдых.\n"
+    "2. Памятник Салавату Юлаеву — главный символ Уфы и лучшая смотровая площадка над рекой Белой.\n"
+    "3. Арт-КВАДРАТ — атмосферное городское пространство в историческом центре с кафе, стрит-артом и событиями.\n"
+    "4. Набережная реки Белой — просторный променад для прогулок и красивых фото.\n"
+    "5. Монумент Дружбы — знаковый исторический памятник на берегу реки Белой.\n"
+    "6. Мечеть «Ляля-Тюльпан» — узнаваемая архитектура в форме раскрывшегося бутона тюльпана.\n"
+    "7. «Уфа-Арена» — главная спортивная и концертная площадка, домашняя арена ХК «Салават Юлаев».\n"
+    "8. «Огни Уфы» — популярный развлекательный комплекс и концертная площадка (концерты, стендап, шоу)."
+)
+
+
+def load_sights() -> List[Dict[str, str]]:
+    if not SIGHTS_DB_PATH.exists():
+        return []
+    try:
+        data = json.loads(SIGHTS_DB_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_sights(items: List[Dict[str, str]]) -> None:
+    SIGHTS_DB_PATH.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def build_nearby_text(apt_id: str) -> str:
+    apt_title = APARTMENTS.get(apt_id, {}).get("title", "квартиры")
+    if apt_id == "3":
+        cafe_block = (
+            "☕ Кофе и завтраки:\n"
+            "• «Не просто кофе» — б-р Ибрагимова, 90/2, 1 этаж (прямо в вашем доме!).\n"
+            "• Пекарня «Смена вкуса» — ул. Пархоменко, 156, 1 этаж (сырники, скрэмбл, каши, выпечка, кофе, ланчи).\n"
+            "• «Бистро Ланч» — ул. Пархоменко, 156, 3 этаж (ТЦ «ЯЙ», быстрый обед).\n"
+            "• «Брауни» — пекарня-кондитерская возле парка им. И. Якутова (ул. Ленина, 75 — свежая выпечка, десерты, завтраки).\n"
+            "• Кафе «Борисов» — ул. Пархоменко, 156Б."
+        )
+    else:
+        cafe_block = (
+            "☕ Кофе, завтраки и обед:\n"
+            "• Пекарня «Смена вкуса» — ул. Пархоменко, 156, 1 этаж (сырники, скрэмбл, каши, выпечка, кофе, ланчи).\n"
+            "• «Бистро Ланч» — ул. Пархоменко, 156, 3 этаж (ТЦ «ЯЙ», быстрый обед).\n"
+            "• «Не просто кофе» — б-р Ибрагимова, 90/2, 1 этаж (рядом в соседнем ЖК).\n"
+            "• «Брауни» — пекарня-кондитерская возле парка им. И. Якутова (ул. Ленина, 75 — свежая выпечка, десерты, завтраки).\n"
+            "• Кафе «Борисов» — ул. Пархоменко, 156Б."
+        )
+    return (
+        f"🍽 Где поесть и что рядом — «{apt_title}»\n\n"
+        f"{cafe_block}\n\n"
+        "✨ Необычные и видовые рестораны Уфы:\n"
+        "• «Вид сверху» — ул. 50 лет СССР, 34, 25 этаж (БЦ «Статус»). Панорамный ресторан и спортбар с видом на город с высоты ~100 м.\n"
+        "• «Pan Asia HoGo» (Хого) — ул. Октябрьской Революции, 3 (ежедневно 12:00–00:00). Первый в Уфе ресторан с конвейерным столом — готовите блюда прямо в своём котелке.\n"
+        "• «Sky Lounge» — ул. Цюрупы, 7, 8 этаж (крыша отеля Sheratonplaza). Панорамный вид на центр и Забелье, коктейли.\n"
+        "• «Высота 22» — ул. Менделеева, 160/9. Панорамный ресторанный комплекс на высоте.\n\n"
+        "🥘 Башкирская национальная кухня:\n"
+        "• «Дуслык» — ул. Крупской, 9 (совсем рядом!). Бешбармак, тукмас, кыстыбый, блюда из конины и утки, башкирский чай. Вс–чт 12:00–00:00, пт–сб 12:00–01:00.\n"
+        "• «Азык-Тулек» — ул. Карла Маркса, 3Б (ежедневно 12:00–00:00). Современная башкирская кухня из локальных продуктов, десерты с мёдом и национальные костюмы для фото.\n"
+        "• «Honey» (Хани) — ул. Октябрьской Революции, 78 (пн–сб 13:00–00:00). Современная подача традиционных блюд: бешбармак, зур бэлеш, кыстыбый, медовые десерты.\n"
+        "• «Kumpan Terra» — ул. 50-летия Октября, 20. Локальная башкирская кухня и этнический интерьер (абажуры в виде юрт, стойка в виде реки Агидель).\n"
+        "• «Aibat Hallyar» — ул. Свердлова, 100 (круглосуточно). Популярный башкирский стритфуд: кыстыбый с разными начинками по домашним рецептам.\n\n"
+        "🛒 Продукты и покупки (всё рядом — ТЦ «ЯЙ», ул. Пархоменко, 156):\n"
+        "• Гипермаркет «Лента» — 1 этаж, ежедневно 08:00–23:00.\n"
+        "• Банкоматы на 1 этаже: Т-Банк, Сбербанк, Уралсиб, Газпромбанк.\n"
+        "• DNS (техника, 2 этаж), Rich Family (детские товары) и фудкорт (3 этаж).\n\n"
+        "💊 Аптеки:\n"
+        "• «Фармленд» — ул. Пархоменко, 156, 1 этаж (08:00–23:00).\n"
+        "• «Фармленд» (круглосуточная 24/7) — ул. Айская, 72.\n\n"
+        "💡 Нужны ближайшие супермаркеты или доставка? Нажмите «🛒 Продукты» ниже!"
+    )
+
+
+def build_groceries_text(apt_id: str) -> str:
+    apt_title = APARTMENTS.get(apt_id, {}).get("title", "квартиры")
+    if apt_id == "3":
+        header_note = "Ближе всего к Grand&Grand (б-р Ибрагимова, 90/2) — «Монетка», «Лента» и доставка «Самокат»:"
+    else:
+        header_note = "Ближе всего к квартирам на ул. Пархоменко — гипермаркет «Лента» (ТЦ «ЯЙ») и доставка «Самокат»:"
+    return (
+        f"🛒 Продукты рядом — «{apt_title}»\n"
+        f"{header_note}\n\n"
+        "• Гипермаркет «Лента» — ул. Пархоменко, 156, 1 этаж (ТЦ «ЯЙ»), ежедневно 08:00–23:00. "
+        "Большой выбор продуктов, готовая еда, рядом банкоматы и аптека.\n"
+        "• «Монетка» — б-р Ибрагимова, 88, 1 этаж (ТЦ «Три кита»), ежедневно 08:00–23:00. "
+        "Ближайшая к Grand&Grand! (Ещё одна: б-р Ибрагимова, 19А.)\n"
+        "• «Чижик» — б-р Ибрагимова, 57, 1 этаж, ежедневно 09:00–21:00. "
+        "Выгодные цены на базовые продукты.\n"
+        "• «Пятёрочка» — б-р Ибрагимова, 21, ежедневно 08:00–23:00. "
+        "(Обратите внимание: старая точка на ул. Пархоменко, 156/1 закрыта.)\n"
+        "• «Самокат» — быстрая доставка продуктов и готовой еды от 15 минут прямо до двери "
+        "через приложение «Самокат» (даркстор рядом, на б-р Ибрагимова, 88)."
+    )
+
+
+def build_guest_faq_rows(apt_id: str) -> List[List[Dict[str, str]]]:
+    return [
+        [
+            {"type": "callback", "text": "📶 Wi-Fi", "payload": f"faq:wifi:{apt_id}"},
+            {"type": "callback", "text": "🅿️ Парковка", "payload": f"faq:parking:{apt_id}"},
+        ],
+        [
+            {"type": "callback", "text": "📺 Техника и быт", "payload": f"faq:appliances:{apt_id}"},
+            {"type": "callback", "text": "🗑 Мусорные контейнеры", "payload": f"faq:trash:{apt_id}"},
+        ],
+        [
+            {"type": "callback", "text": "➕ Доп. услуги", "payload": f"upsell_menu:{apt_id}"},
+            {"type": "callback", "text": "🎭 Афиша Уфы", "payload": f"afisha:view:{apt_id}"},
+        ],
+        [
+            {"type": "callback", "text": "🍽 Где поесть / рядом", "payload": f"nearby:view:{apt_id}"},
+            {"type": "callback", "text": "📸 Достопримечательности", "payload": f"sights:view:{apt_id}"},
+        ],
+        [
+            {"type": "callback", "text": "🛒 Продукты", "payload": f"groceries:view:{apt_id}"},
+        ],
+        [
+            {"type": "link", "text": "⛸ Покататься на коньках", "url": "https://2gis.ru/ufa/search/%D0%9A%D0%B0%D1%82%D0%BA%D0%B8%20%D1%81%20%D0%BF%D1%80%D0%BE%D0%BA%D0%B0%D1%82%D0%BE%D0%BC%20%D0%BA%D0%BE%D0%BD%D1%8C%D0%BA%D0%BE%D0%B2"},
+            {"type": "link", "text": "🎄 Новогодняя ёлка в Уфе", "url": "https://2gis.ru/ufa/search/%D0%BD%D0%BE%D0%B2%D0%BE%D0%B3%D0%BE%D0%B4%D0%BD%D1%8F%D1%8F%20%D1%91%D0%BB%D0%BA%D0%B0?m=55.958761%2C54.735922%2F10.85"},
+        ],
+    ]
+
+
 def load_apartment_videos() -> Dict[str, List[Dict[str, str]]]:
     if not VIDEOS_DB_PATH.exists():
         return {}
@@ -551,6 +857,34 @@ class TTLockClient:
         if data.get("errcode"):
             raise RuntimeError(f"TTLock errcode={data.get('errcode')}: {data.get('errmsg')}")
         return data
+
+    def list_lock_records(
+        self,
+        lock_id: int,
+        start_ms: int,
+        end_ms: int,
+        page_no: int = 1,
+        page_size: int = 50,
+    ) -> List[Dict[str, Any]]:
+        token = self._get_token()
+        resp = requests.get(
+            f"{TTLOCK_API_BASE}/v3/lockRecord/list",
+            params={
+                "clientId": TTLOCK_CLIENT_ID,
+                "accessToken": token,
+                "lockId": lock_id,
+                "startDate": start_ms,
+                "endDate": end_ms,
+                "pageNo": page_no,
+                "pageSize": page_size,
+                "date": int(time.time() * 1000),
+            },
+            timeout=25,
+        )
+        data = resp.json()
+        if data.get("errcode"):
+            raise RuntimeError(f"TTLock lockRecord errcode={data.get('errcode')}: {data.get('errmsg')}")
+        return data.get("list") or []
 
 
 ttlock_client = TTLockClient()
@@ -1143,6 +1477,14 @@ def start_apartment_menu(bot: MaxBotClient, user_id: int, first_name: str = "", 
         for apt_id, apt in APARTMENTS.items()
     ]
     if not edit_mode:
+        buttons.append([
+            {"type": "callback", "text": "🎭 Афиша Уфы", "payload": "afisha:view:0"},
+            {"type": "callback", "text": "🍽 Где поесть", "payload": "nearby:view:0"},
+        ])
+        buttons.append([
+            {"type": "callback", "text": "🛒 Продукты", "payload": "groceries:view:0"},
+            {"type": "callback", "text": "📸 Достопримечательности", "payload": "sights:view:0"},
+        ])
         buttons.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": "guest:ask_admin:0"}])
     collage_token = None if edit_mode else get_collage_token(bot)
     if collage_token:
@@ -1398,6 +1740,89 @@ def complete_signature(bot: MaxBotClient, user_id: int, session: Dict[str, Any],
     USER_SESSIONS.pop(user_id, None)
 
 
+def send_guest_welcome_menu(bot: MaxBotClient, guest_id: int, apt_id: str, info: Dict[str, Any]) -> None:
+    """Отправляет приветственное сообщение и основное меню кнопок после входа гостя в квартиру."""
+    apt_title = APARTMENTS.get(apt_id, {}).get("title", "квартиру")
+    _, co_t = get_apt_times(apt_id)
+    greeting = extract_greeting_name(info.get("full_name", ""))
+    name_part = f", {greeting}" if greeting else ""
+    welcome_text = (
+        f"🏠 Добро пожаловать в «{apt_title}»{name_part}!\n"
+        "Рады, что вы успешно заселились — располагайтесь и отдыхайте! ✨\n\n"
+        "Ниже собрали всё полезное на время проживания: Wi-Fi, парковка, техника, "
+        "мусорные контейнеры, продукты, доп. услуги, афиша, места рядом и связь с администратором.\n\n"
+        f"Когда освободите квартиру, пожалуйста, нажмите «✅ Я выехал» (выезд до {co_t})."
+    )
+    buttons: List[List[Dict[str, str]]] = []
+    buttons.extend(build_guest_faq_rows(apt_id))
+    buttons.append([{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{apt_id}"}])
+    buttons.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id}"}])
+    bot.send_message(user_id=guest_id, text=welcome_text, buttons=buttons)
+
+
+def ttlock_unlock_watcher_loop(bot: MaxBotClient) -> None:
+    """Раз в 40 сек проверяет журнал открытий TTLock и шлёт приветствие + меню после входа по коду."""
+    while True:
+        time.sleep(40)
+        if not ttlock_client.is_configured:
+            continue
+        try:
+            bookings = load_bookings()
+            now_ms = int(time.time() * 1000)
+            changed = False
+            for guest_id_str, rec in list(bookings.items()):
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("welcome_sent") or rec.get("checked_out"):
+                    continue
+                passcode = str(rec.get("ttlock_passcode") or "").strip()
+                lock_ids = rec.get("ttlock_lock_ids") or []
+                if not passcode or not lock_ids:
+                    continue
+                approved_ts = float(rec.get("approved_ts") or 0)
+                if not approved_ts or time.time() - approved_ts > 7 * 24 * 3600:
+                    continue
+                apt_door_lock_id = int(lock_ids[-1])
+                start_ms = int((approved_ts - 300) * 1000)
+                try:
+                    records = ttlock_client.list_lock_records(apt_door_lock_id, start_ms=start_ms, end_ms=now_ms, page_size=50)
+                except Exception as exc:
+                    logger.warning("TTLock lockRecord ошибка (lock_id=%s): %s", apt_door_lock_id, exc)
+                    continue
+                matched = False
+                for r in records:
+                    if not isinstance(r, dict):
+                        continue
+                    r_pwd = str(r.get("keyboardPwd") or "").strip()
+                    r_type = r.get("recordType")
+                    r_ok = r.get("success", 1)
+                    if r_pwd == passcode and r_type == 4 and r_ok == 1:
+                        matched = True
+                        break
+                if matched:
+                    guest_id = int(guest_id_str)
+                    apt_id = str(rec.get("apt_id") or "")
+                    try:
+                        send_guest_welcome_menu(bot, guest_id, apt_id, rec)
+                        rec["welcome_sent"] = True
+                        rec["welcome_sent_at"] = datetime.now(UFA_TZ).strftime("%d.%m.%Y %H:%M")
+                        changed = True
+                        apt_title = APARTMENTS.get(apt_id, {}).get("title", apt_id)
+                        notify_txt = (
+                            f"🔑 Гость {rec.get('full_name', '')} открыл дверь кодом в «{apt_title}» — "
+                            "отправил приветственное сообщение и основное меню."
+                        )
+                        logger.info(notify_txt)
+                        if ADMIN_USER_ID.isdigit():
+                            bot.send_message(user_id=int(ADMIN_USER_ID), text=notify_txt)
+                    except Exception as exc:
+                        logger.warning("Не удалось отправить приветствие гостю %s: %s", guest_id, exc)
+            if changed:
+                save_bookings(bookings)
+        except Exception as exc:
+            logger.warning("Ошибка в цикле отслеживания TTLock: %s", exc)
+
+
 def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
     upd_type = upd.get("update_type")
 
@@ -1478,6 +1903,7 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     msg_lines = [f"Здравствуйте, {greeting}! Ваш договор одобрен. Добро пожаловать!"]
 
                     lock_ids = get_apartment_lock_ids(apt_id)
+                    generated_code = ""
                     if ttlock_client.is_configured and lock_ids:
                         try:
                             code_val, start_lbl, end_lbl = generate_guest_passcode_for_locks(
@@ -1488,6 +1914,7 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                                 checkout_str=info.get("checkout_date", ""),
                                 apt_id=apt_id,
                             )
+                            generated_code = str(code_val).strip()
                             msg_lines.append(
                                 f"\n🔑 Ваш код от входной двери: {code_val}#\n"
                                 f"(Обязательно нажмите символ # после цифр.)\n"
@@ -1512,11 +1939,16 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     APPROVED_GUESTS[guest_id] = info
                     # Сохраняем бронь в /app/data/bookings.json для автонапоминаний и кнопки «Я выехал»
                     bookings = load_bookings()
+                    has_auto_welcome = bool(generated_code and lock_ids)
                     bookings[str(guest_id)] = {
                         **info,
                         "checked_out": False,
                         "reminded_morning": False,
                         "reminded_late": False,
+                        "ttlock_passcode": generated_code,
+                        "ttlock_lock_ids": lock_ids,
+                        "approved_ts": time.time(),
+                        "welcome_sent": not has_auto_welcome,
                         "approved_at": datetime.now(UFA_TZ).strftime("%d.%m.%Y %H:%M"),
                     }
                     save_bookings(bookings)
@@ -1524,16 +1956,24 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     instruction = CHECKIN_INSTRUCTIONS.get(apt_id, "")
                     if instruction:
                         msg_lines.append("\n" + instruction)
-                    msg_lines.append(
-                        "\n🔐 Когда освободите квартиру, пожалуйста, нажмите кнопку «✅ Я выехал» ниже — "
-                        "это сразу запустит проверку номера и ускорит возврат вашего залога!"
-                    )
 
                     buttons = []
                     if apt_id != "3":  # В Grand&Grand (б-р Ибрагимова, 90/2) заезд по инструкции, магниты в квартире
                         buttons.append([{"type": "callback", "text": "🔑 Запросить ссылку на домофон/шлагбаум", "payload": f"req_intercom:{apt_id}"}])
-                    buttons.append([{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{apt_id}"}])
-                    buttons.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id}"}])
+                    if has_auto_welcome:
+                        msg_lines.append(
+                            "\n✨ Как только вы откроете входную дверь своим кодом, я сразу пришлю "
+                            "приветствие и все полезные кнопки (Wi-Fi, парковка, техника, продукты, афиша и т. д.)."
+                        )
+                        buttons.append([{"type": "callback", "text": "✅ Я уже в квартире", "payload": f"guest:entered:{apt_id}"}])
+                    else:
+                        msg_lines.append(
+                            "\n🔐 Когда освободите квартиру, пожалуйста, нажмите кнопку «✅ Я выехал» ниже — "
+                            "это сразу запустит проверку номера и ускорит возврат вашего залога!"
+                        )
+                        buttons.extend(build_guest_faq_rows(apt_id))
+                        buttons.append([{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{apt_id}"}])
+                        buttons.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id}"}])
                     bot.send_message(
                         user_id=guest_id,
                         text="\n".join(msg_lines),
@@ -1566,6 +2006,17 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     user_id=user_id,
                     text=f"✅ Готово! Для «{APARTMENTS.get(apt_id, {}).get('title', apt_id)}» сохранено видео: {count} шт.",
                 )
+            return
+        elif payload.startswith("guest:entered:"):
+            bookings = load_bookings()
+            rec = bookings.get(str(user_id)) or APPROVED_GUESTS.get(user_id) or {}
+            apt_id = payload.split(":", 2)[2] if payload.count(":") >= 2 else ""
+            apt_id = apt_id or rec.get("apt_id", "")
+            send_guest_welcome_menu(bot, user_id, apt_id, rec)
+            if str(user_id) in bookings and not bookings[str(user_id)].get("welcome_sent"):
+                bookings[str(user_id)]["welcome_sent"] = True
+                bookings[str(user_id)]["welcome_sent_at"] = datetime.now(UFA_TZ).strftime("%d.%m.%Y %H:%M")
+                save_bookings(bookings)
             return
         elif payload.startswith("guest:checkout:"):
             apt_id = payload.split(":", 2)[2]
@@ -1761,6 +2212,131 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                         f"• Дата выезда: {rec.get('checkout_date', '—')}"
                     ),
                 )
+            return
+        elif payload.startswith("upsell_menu:"):
+            apt_id = payload.split(":", 1)[1] if ":" in payload else ""
+            if not apt_id or apt_id == "0":
+                info = APPROVED_GUESTS.get(user_id) or load_bookings().get(str(user_id)) or {}
+                apt_id = info.get("apt_id", "")
+            rows = build_upsell_rows(apt_id)
+            rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id or '0'}"}])
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    "➕ Дополнительные услуги (по запросу):\n"
+                    "Выберите, что вам нужно — администратор уточнит наличие и стоимость, "
+                    "а оплатить можно удобно по СБП."
+                ),
+                buttons=rows,
+            )
+            return
+        elif payload.startswith("upsell:"):
+            parts = payload.split(":", 2)
+            key = parts[1] if len(parts) > 1 else ""
+            apt_id = parts[2] if len(parts) > 2 else ""
+            service_label = UPSELL_SERVICES.get(key)
+            if service_label:
+                info = APPROVED_GUESTS.get(user_id) or PENDING_APPROVALS.get(user_id) or load_bookings().get(str(user_id)) or {}
+                apt_id = (apt_id if apt_id and apt_id != "0" else "") or info.get("apt_id", "")
+                apt_title = APARTMENTS.get(apt_id, {}).get("title", "—")
+                guest_name = info.get("full_name", f"user_id={user_id}")
+                phone = info.get("phone", "—")
+                dates = f"{info.get('checkin_date', '—')} — {info.get('checkout_date', '—')}"
+                bot.send_message(
+                    user_id=user_id,
+                    text=(
+                        f"✅ Запрос на «{service_label}» отправлен администратору!\n"
+                        "Владимир скоро ответит вам здесь и уточнит стоимость и доступность."
+                    ),
+                )
+                if ADMIN_USER_ID.isdigit():
+                    bot.send_message(
+                        user_id=int(ADMIN_USER_ID),
+                        text=(
+                            f"➕ Запрос на доп. услугу!\n"
+                            f"• Услуга: {service_label}\n"
+                            f"• Квартира: {apt_title}\n"
+                            f"• Гость: {guest_name}\n"
+                            f"• Телефон: {phone}\n"
+                            f"• Даты: {dates}"
+                        ),
+                        buttons=[[{"type": "callback", "text": "↩️ Ответить гостю", "payload": f"admin:reply_guest:{user_id}:{apt_id or '0'}"}]],
+                    )
+            return
+        elif payload.startswith("sights:view:"):
+            info = APPROVED_GUESTS.get(user_id) or load_bookings().get(str(user_id)) or {}
+            apt_id = payload.split(":", 2)[2] if payload.count(":") >= 2 else ""
+            apt_id = (apt_id if apt_id and apt_id != "0" else "") or info.get("apt_id", "")
+            nav_rows = build_guest_faq_rows(apt_id)
+            nav_rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id or '0'}"}])
+            sights = load_sights()
+            if sights:
+                for idx, item in enumerate(sights, start=1):
+                    try:
+                        token = item.get("token") or item.get("file_id") or ""
+                        if token:
+                            bot.send_message(
+                                user_id=user_id,
+                                text=(item.get("caption") or f"Достопримечательность Уфы #{idx}")[:1000],
+                                file_token=token,
+                                media_type="image",
+                            )
+                    except Exception as exc:
+                        logger.warning("Не удалось отправить фото достопримечательности #%s: %s", idx, exc)
+                bot.send_message(user_id=user_id, text="Куда хотите заглянуть ещё? Выберите раздел ниже:", buttons=nav_rows)
+            else:
+                bot.send_message(user_id=user_id, text=DEFAULT_UFA_SIGHTS, buttons=nav_rows)
+            return
+        elif payload.startswith("nearby:view:"):
+            info = APPROVED_GUESTS.get(user_id) or load_bookings().get(str(user_id)) or {}
+            apt_id = payload.split(":", 2)[2] if payload.count(":") >= 2 else ""
+            apt_id = (apt_id if apt_id and apt_id != "0" else "") or info.get("apt_id", "")
+            nav_rows = build_guest_faq_rows(apt_id)
+            nav_rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id or '0'}"}])
+            bot.send_message(user_id=user_id, text=build_nearby_text(apt_id), buttons=nav_rows)
+            return
+        elif payload.startswith("groceries:view:"):
+            info = APPROVED_GUESTS.get(user_id) or load_bookings().get(str(user_id)) or {}
+            apt_id = payload.split(":", 2)[2] if payload.count(":") >= 2 else ""
+            apt_id = (apt_id if apt_id and apt_id != "0" else "") or info.get("apt_id", "")
+            nav_rows = build_guest_faq_rows(apt_id)
+            nav_rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id or '0'}"}])
+            bot.send_message(user_id=user_id, text=build_groceries_text(apt_id), buttons=nav_rows)
+            return
+        elif payload.startswith("afisha:view:"):
+            info = APPROVED_GUESTS.get(user_id) or load_bookings().get(str(user_id)) or {}
+            apt_id = payload.split(":", 2)[2] if payload.count(":") >= 2 else ""
+            apt_id = (apt_id if apt_id and apt_id != "0" else "") or info.get("apt_id", "")
+            nav_rows = [[{"type": "link", "text": "🎟 Открыть Яндекс Афишу Уфы", "url": "https://afisha.yandex.ru/ufa"}]]
+            nav_rows.extend(build_guest_faq_rows(apt_id))
+            nav_rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id or '0'}"}])
+            bot.send_message(user_id=user_id, text=load_afisha_text(), buttons=nav_rows)
+            return
+        elif payload.startswith("faq:"):
+            parts = payload.split(":")
+            topic = parts[1] if len(parts) > 1 else ""
+            apt_id = parts[2] if len(parts) > 2 else ""
+            if not apt_id or apt_id == "0":
+                info = APPROVED_GUESTS.get(user_id) or load_bookings().get(str(user_id)) or {}
+                apt_id = info.get("apt_id", "")
+            faq_text = build_faq_text(topic, apt_id)
+            if faq_text:
+                nav_rows = build_guest_faq_rows(apt_id)
+                nav_rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id or '0'}"}])
+                if topic == "trash":
+                    grp = TRASH_GROUP_BY_APT.get(apt_id, "")
+                    trash_tok = load_trash_videos().get(grp, "")
+                    if trash_tok:
+                        try:
+                            bot.send_message(
+                                user_id=user_id,
+                                text="Видеоинструкция: расположение мусорных контейнеров",
+                                file_token=trash_tok,
+                                media_type="video",
+                            )
+                        except Exception as exc:
+                            logger.warning("Не удалось отправить видео мусорных контейнеров: %s", exc)
+                bot.send_message(user_id=user_id, text=faq_text, buttons=nav_rows)
             return
         elif payload.startswith("guest:ask_admin:"):
             apt_id = payload.split(":", 2)[2]
@@ -2025,6 +2601,53 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                 return
 
         is_admin = ADMIN_USER_ID.isdigit() and str(user_id) == ADMIN_USER_ID
+        if is_admin and user_id in ADMIN_AFISHA_EDIT and text:
+            if text.strip().lower() in {"/cancel", "отмена"}:
+                ADMIN_AFISHA_EDIT.pop(user_id, None)
+                bot.send_message(user_id=user_id, text="Обновление афиши отменено.")
+                return
+            ADMIN_AFISHA_EDIT.pop(user_id, None)
+            save_afisha_text(text)
+            bot.send_message(user_id=user_id, text="✅ Афиша Уфы обновлена! Гости уже видят новую подборку по кнопке «🎭 Афиша Уфы».")
+            return
+
+        if is_admin and user_id in ADMIN_SIGHT_UPLOAD:
+            if text.strip().lower() in {"/done", "/cancel", "готово", "отмена"}:
+                ADMIN_SIGHT_UPLOAD.pop(user_id, None)
+                bot.send_message(user_id=user_id, text=f"✅ Готово! Сохранено фото достопримечательностей: {len(load_sights())} шт.")
+                return
+            img_att = next((a for a in attachments if a.get("type") == "image"), None)
+            if img_att:
+                itoken = (img_att.get("payload") or {}).get("token")
+                if itoken:
+                    items = load_sights()
+                    items.append({"token": itoken, "caption": text or f"Достопримечательность Уфы #{len(items) + 1}"})
+                    save_sights(items)
+                    bot.send_message(
+                        user_id=user_id,
+                        text=f"📸 Фото #{len(items)} сохранено! Пришлите следующее фото с подписью или отправьте /done.",
+                    )
+                    return
+
+        if is_admin and user_id in ADMIN_TRASH_UPLOAD:
+            if text.strip().lower() in {"/cancel", "отмена"}:
+                ADMIN_TRASH_UPLOAD.pop(user_id, None)
+                bot.send_message(user_id=user_id, text="Загрузка видео мусорки отменена.")
+                return
+            vid_att = next((a for a in attachments if a.get("type") in {"video", "file"}), None)
+            if vid_att:
+                vtoken = (vid_att.get("payload") or {}).get("token")
+                if vtoken:
+                    grp = ADMIN_TRASH_UPLOAD.pop(user_id)
+                    tv = load_trash_videos()
+                    tv[grp] = vtoken
+                    save_trash_videos(tv)
+                    bot.send_message(
+                        user_id=user_id,
+                        text=f"✅ Видео мусорных контейнеров сохранено для «{TRASH_GROUP_LABELS.get(grp, grp)}»!",
+                    )
+                    return
+
         if is_admin and user_id in ADMIN_VIDEO_UPLOAD:
             if text.strip().lower() in {"/done", "готово"}:
                 apt_id = ADMIN_VIDEO_UPLOAD.pop(user_id)
@@ -2259,6 +2882,9 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     "• /clearvideo 1..5 — удалить видео квартиры (чтобы перезалить)\n"
                     "• /done — завершить загрузку видео\n"
                     "• /contracts — архив подписанных договоров (или /contracts ГГГГ-ММ — скачать ZIP)\n"
+                    "• /setafisha и /clearafisha — обновить / сбросить текст афиши\n"
+                    "• /setsight и /clearsights — добавить / очистить фото достопримечательностей\n"
+                    "• /settrash zh|grand|a — загрузить видео мусорных контейнеров\n"
                     "• /excel — скачать Excel-таблицу со всеми гостями"
                 ),
             )
@@ -2326,6 +2952,57 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                 lines.append(f"• {f.name} ({kb} КБ)")
             lines.append("\nЧтобы скачать ZIP за месяц, отправьте: /contracts ГГГГ-ММ")
             bot.send_message(user_id=user_id, text="\n".join(lines))
+            return
+
+        if is_admin and text.strip().lower() == "/setsight":
+            ADMIN_SIGHT_UPLOAD[user_id] = True
+            bot.send_message(
+                user_id=user_id,
+                text=(
+                    "Присылайте фото достопримечательностей Уфы с короткой подписью (название + 1–2 строки описания).\n"
+                    "Когда закончите — отправьте /done."
+                ),
+            )
+            return
+
+        if is_admin and text.strip().lower() == "/clearsights":
+            save_sights([])
+            bot.send_message(user_id=user_id, text="🗑 Список фото достопримечательностей очищен.")
+            return
+
+        if is_admin and text.strip().lower() == "/setafisha":
+            ADMIN_AFISHA_EDIT[user_id] = True
+            bot.send_message(
+                user_id=user_id,
+                text="Вставьте и отправьте сюда свежий текст афиши Уфы (для отмены — /cancel).",
+            )
+            return
+
+        if is_admin and text.strip().lower() == "/clearafisha":
+            if AFISHA_DB_PATH.exists():
+                AFISHA_DB_PATH.unlink()
+            bot.send_message(user_id=user_id, text="✅ Афиша сброшена к встроенной подборке.")
+            return
+
+        if is_admin and text.strip().lower().startswith("/settrash"):
+            parts = text.strip().split(maxsplit=1)
+            grp = parts[1].strip().lower() if len(parts) > 1 else ""
+            if grp not in TRASH_GROUP_LABELS:
+                bot.send_message(
+                    user_id=user_id,
+                    text=(
+                        "Укажите дом после команды:\n"
+                        "• /settrash zh — 156Ж (Жквартира и Жстудия)\n"
+                        "• /settrash grand — Grand&Grand (Ибрагимова, 90/2)\n"
+                        "• /settrash a — 156А (Черника и Оливка)"
+                    ),
+                )
+                return
+            ADMIN_TRASH_UPLOAD[user_id] = grp
+            bot.send_message(
+                user_id=user_id,
+                text=f"Отправьте видео расположения мусорных контейнеров для «{TRASH_GROUP_LABELS[grp]}» (для отмены — /cancel).",
+            )
             return
 
         if is_admin and text.strip().lower() == "/videos":
@@ -2718,6 +3395,7 @@ def main() -> None:
     bot = MaxBotClient(BOT_TOKEN)
     marker: Optional[int] = None
     threading.Thread(target=checkout_reminder_loop, args=(bot,), daemon=True).start()
+    threading.Thread(target=ttlock_unlock_watcher_loop, args=(bot,), daemon=True).start()
     logger.info("Бот запущен (Long Polling + напоминания о выезде). Ожидание сообщений...")
 
     while True:
