@@ -22,6 +22,8 @@
 
 import hashlib
 import json
+import csv
+import zipfile
 import threading
 import os
 import random
@@ -154,6 +156,11 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data" if Path("/app/data").exists() 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 VIDEOS_DB_PATH = DATA_DIR / "videos.json"
 BOOKINGS_DB_PATH = DATA_DIR / "bookings.json"
+CONTRACTS_DIR = DATA_DIR / "contracts"
+CONTRACTS_DIR.mkdir(parents=True, exist_ok=True)
+GUESTS_XLSX_PATH = DATA_DIR / "guests.xlsx"
+GUESTS_CSV_PATH = DATA_DIR / "guests.csv"
+EXCEL_LOCK = threading.Lock()
 # ID горничной в MAX (укажите в Bothost -> Переменные окружения -> CLEANER_USER_ID)
 CLEANER_USER_ID = os.getenv("CLEANER_USER_ID", "").strip()
 # Время автоматического напоминания в день выезда (по Уфе, UTC+5)
@@ -177,16 +184,10 @@ def save_bookings(bookings: Dict[str, Dict[str, Any]]) -> None:
 # Коллаж с 5 квартирами (кладётся рядом с main.py в репозиторий GitHub)
 COLLAGE_PATH = Path(__file__).resolve().parent / "apartments_collage_v3.png"
 
-# Кэш одобренных гостей (чтобы работала кнопка «Запросить ссылку на шлагбаум»)
+# Кэш одобренных гостей (чтобы работала кнопка «Запросить ссылку на домофон/шлагбаум»)
 APPROVED_GUESTS: Dict[int, Dict[str, Any]] = {}
 # Состояние загрузки видео администратором: {admin_user_id: apt_id}
 ADMIN_VIDEO_UPLOAD: Dict[int, str] = {}
-ADMIN_TRASH_UPLOAD: Dict[int, str] = {}
-ADMIN_AFISHA_EDIT: Dict[int, bool] = {}
-ADMIN_SIGHT_UPLOAD: Dict[int, bool] = {}
-TRASH_VIDEOS_DB_PATH = DATA_DIR / "max_trash_videos.json"
-AFISHA_DB_PATH = DATA_DIR / "max_afisha.json"
-SIGHTS_DB_PATH = DATA_DIR / "max_sights.json"
 ADMIN_LINK_REPLY: Dict[int, Dict[str, Any]] = {}
 ADMIN_PAY_REPLY: Dict[int, Dict[str, Any]] = {}
 GUEST_AWAITING_PAYMENT: Dict[int, Dict[str, Any]] = {}
@@ -196,6 +197,82 @@ ADMIN_GUEST_REPLY: Dict[int, Dict[str, Any]] = {}
 YANDEX_REVIEWS_URL = "https://yandex.ru/maps/org/igosti/225686890487/reviews/"
 # Кэш загруженного токена коллажа
 _COLLAGE_TOKEN_CACHE: Optional[str] = None
+
+
+
+def append_guest_to_excel(row: Dict[str, Any]) -> Path:
+    """Добавляет строку с данными подписанного договора в /app/data/guests.xlsx (с резервом CSV, если openpyxl не установлен)."""
+    headers = [
+        "Дата подписания",
+        "ФИО гостя",
+        "Дата заезда",
+        "Дата выезда",
+        "Стоимость (руб.)",
+        "Телефон",
+        "Электронка",
+        "Квартира",
+        "Сервис",
+    ]
+    values = [
+        row.get("signed_at", ""),
+        row.get("full_name", ""),
+        row.get("checkin_date", ""),
+        row.get("checkout_date", ""),
+        row.get("price", ""),
+        row.get("phone", ""),
+        row.get("email", ""),
+        row.get("apt_title", ""),
+        row.get("booking_source", ""),
+    ]
+    with EXCEL_LOCK:
+        try:
+            from openpyxl import Workbook, load_workbook
+            from openpyxl.styles import Font, PatternFill, Alignment
+
+            if GUESTS_XLSX_PATH.exists():
+                wb = load_workbook(GUESTS_XLSX_PATH)
+                ws = wb.active
+            else:
+                wb = Workbook()
+                ws = wb.active
+                ws.title = "Гости"
+                ws.append(headers)
+                header_fill = PatternFill(start_color="E8F0FE", end_color="E8F0FE", fill_type="solid")
+                header_font = Font(bold=True, color="1F2937")
+                for col_idx, _ in enumerate(headers, start=1):
+                    cell = ws.cell(row=1, column=col_idx)
+                    cell.fill = header_fill
+                    cell.font = header_font
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                ws.freeze_panes = "A2"
+                ws.auto_filter.ref = "A1:I1"
+                widths = [20, 32, 14, 14, 18, 18, 28, 18, 16]
+                for col_idx, w in enumerate(widths, start=1):
+                    ws.column_dimensions[chr(64 + col_idx)].width = w
+
+            ws.append(values)
+            ws.auto_filter.ref = f"A1:I{ws.max_row}"
+            price_digits = re.sub(r"\D+", "", str(row.get("price", "")))
+            if price_digits:
+                ws.cell(row=ws.max_row, column=5).value = int(price_digits)
+            wb.save(GUESTS_XLSX_PATH)
+            return GUESTS_XLSX_PATH
+        except ImportError:
+            logger.warning("openpyxl не установлен — сохраняю запись гостя в CSV: %s", GUESTS_CSV_PATH)
+            file_exists = GUESTS_CSV_PATH.exists()
+            with GUESTS_CSV_PATH.open("a", encoding="utf-8-sig", newline="") as f:
+                writer = csv.writer(f, delimiter=";")
+                if not file_exists:
+                    writer.writerow(headers)
+                writer.writerow(values)
+            return GUESTS_CSV_PATH
+
+
+def normalize_email(raw_text: str) -> Optional[str]:
+    cleaned = raw_text.strip()
+    if re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", cleaned):
+        return cleaned.lower()
+    return None
 
 
 def load_apartment_videos() -> Dict[str, List[Dict[str, str]]]:
@@ -258,7 +335,7 @@ CHECKIN_INSTRUCTIONS: Dict[str, str] = {
         "🔑 Вход в студию: ПРАВАЯ дверь внутри квартиры.\n\n"
         "📶 Wi-Fi: логин vozduh | пароль 6y5t4r3e2w1q\n\n"
         "🚗 Шлагбаум: ссылка на открытие действует до 24 часов (подъезжаете к шлагбауму, переходите по ссылке и нажимаете на замочек). "
-        "Если понадобится свежая ссылка — нажмите кнопку «Запросить ссылку на шлагбаум» ниже, и я сразу пришлю новую!\n\n"
+        "Если понадобится свежая ссылка — нажмите кнопку «Запросить ссылку на домофон/шлагбаум» ниже, и я сразу пришлю новую!\n\n"
         "👍 У нас полностью дистанционный заезд — никого ждать с ключами не нужно!\n"
         "🛎️ Если захотите продлить проживание, напишите заранее, чтобы мы закрыли за вами даты.\n"
         "🛏️ Пожалуйста, напишите примерное время вашего выезда."
@@ -270,7 +347,7 @@ CHECKIN_INSTRUCTIONS: Dict[str, str] = {
         "🔑 Вход в студию: ЛЕВАЯ дверь внутри квартиры.\n\n"
         "📶 Wi-Fi: логин vozduh | пароль 6y5t4r3e2w1q\n\n"
         "🚗 Шлагбаум: ссылка на открытие действует до 24 часов (подъезжаете к шлагбауму, переходите по ссылке и нажимаете на замочек). "
-        "Если понадобится свежая ссылка — нажмите кнопку «Запросить ссылку на шлагбаум» ниже, и я сразу пришлю новую!\n\n"
+        "Если понадобится свежая ссылка — нажмите кнопку «Запросить ссылку на домофон/шлагбаум» ниже, и я сразу пришлю новую!\n\n"
         "👍 У нас полностью дистанционный заезд — никого ждать с ключами не нужно!\n"
         "🛎️ Если захотите продлить проживание, напишите заранее, чтобы мы закрыли за вами даты.\n"
         "🛏️ Пожалуйста, напишите примерное время вашего выезда."
@@ -357,34 +434,6 @@ class TTLockClient:
         if data.get("errcode"):
             raise RuntimeError(f"TTLock errcode={data.get('errcode')}: {data.get('errmsg')}")
         return data
-
-    def list_lock_records(
-        self,
-        lock_id: int,
-        start_ms: int,
-        end_ms: int,
-        page_no: int = 1,
-        page_size: int = 50,
-    ) -> List[Dict[str, Any]]:
-        token = self._get_token()
-        resp = requests.get(
-            f"{TTLOCK_API_BASE}/v3/lockRecord/list",
-            params={
-                "clientId": TTLOCK_CLIENT_ID,
-                "accessToken": token,
-                "lockId": lock_id,
-                "startDate": start_ms,
-                "endDate": end_ms,
-                "pageNo": page_no,
-                "pageSize": page_size,
-                "date": int(time.time() * 1000),
-            },
-            timeout=25,
-        )
-        data = resp.json()
-        if data.get("errcode"):
-            raise RuntimeError(f"TTLock lockRecord errcode={data.get('errcode')}: {data.get('errmsg')}")
-        return data.get("list") or []
 
 
 ttlock_client = TTLockClient()
@@ -977,14 +1026,6 @@ def start_apartment_menu(bot: MaxBotClient, user_id: int, first_name: str = "", 
         for apt_id, apt in APARTMENTS.items()
     ]
     if not edit_mode:
-        buttons.append([
-            {"type": "callback", "text": "🎭 Афиша Уфы", "payload": "afisha:view:"},
-            {"type": "callback", "text": "🍽 Где поесть", "payload": "nearby:view:"},
-        ])
-        buttons.append([
-            {"type": "callback", "text": "🛒 Продукты", "payload": "groceries:view:"},
-            {"type": "callback", "text": "📸 Достопримечательности", "payload": "sights:view:"},
-        ])
         buttons.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": "guest:ask_admin:0"}])
     collage_token = None if edit_mode else get_collage_token(bot)
     if collage_token:
@@ -1052,7 +1093,7 @@ def ask_full_name(bot: MaxBotClient, user_id: int, apt_id: str, consent_accepted
     }
     bot.send_message(
         user_id=user_id,
-        text="Шаг 1 из 7. Введите ваши ФИО полностью (например: Иванов Иван Иванович):",
+        text="Шаг 1 из 8. Введите ваши ФИО полностью (например: Иванов Иван Иванович):",
     )
 
 
@@ -1061,7 +1102,7 @@ def show_booking_source_buttons(bot: MaxBotClient, user_id: int, is_edit: bool =
         [{"type": "callback", "text": src, "payload": f"src:{src}"}]
         for src in BOOKING_SOURCES
     ]
-    prefix_txt = "Выберите сервис бронирования (или напишите его название):" if is_edit else "Шаг 6 из 7. Выберите сервис, через который вы бронировали квартиру (или напишите его название):"
+    prefix_txt = "Выберите сервис бронирования (или напишите его название):" if is_edit else "Шаг 6 из 8. Выберите сервис, через который вы бронировали квартиру (или напишите его название):"
     bot.send_message(user_id=user_id, text=prefix_txt, buttons=buttons)
 
 
@@ -1078,7 +1119,8 @@ def show_confirmation(bot: MaxBotClient, user_id: int, session: Dict[str, Any]) 
         f"• Дата заезда: {session['checkin_date']} (с {get_apt_times(session['apt_id'])[0]})\n"
         f"• Дата выезда: {session['checkout_date']} (до {get_apt_times(session['apt_id'])[1]})\n"
         f"• Сервис бронирования: {session['booking_source']}\n"
-        f"• Стоимость проживания: {session['price']} руб."
+        f"• Стоимость проживания: {session['price']} руб.\n"
+        f"• E-mail: {session.get('email') or 'не указан'}"
     )
     buttons = [
         [{"type": "callback", "text": "Сформировать договор PDF", "payload": "confirm:yes"}],
@@ -1108,6 +1150,7 @@ def show_edit_menu(bot: MaxBotClient, user_id: int) -> None:
             {"type": "callback", "text": "Сервис", "payload": "edit:booking_source"},
             {"type": "callback", "text": "Фото паспорта", "payload": "edit:passport_photo"},
         ],
+        [{"type": "callback", "text": "E-mail", "payload": "edit:email"}],
         [{"type": "callback", "text": "Назад к проверке", "payload": "edit:back"}],
     ]
     bot.send_message(user_id=user_id, text="Какое поле нужно исправить?", buttons=buttons)
@@ -1153,12 +1196,17 @@ def finalize_contract(bot: MaxBotClient, user_id: int, session: Dict[str, Any]) 
 def complete_signature(bot: MaxBotClient, user_id: int, session: Dict[str, Any], phone: str) -> None:
     session["signed_phone"] = phone
     session["signed_user_id"] = str(user_id)
-    session["signed_at"] = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+    now_ufa = datetime.now(UFA_TZ)
+    session["signed_at"] = now_ufa.strftime("%d.%m.%Y %H:%M:%S")
 
     bot.send_message(user_id=user_id, text="Фиксирую электронную подпись и отправляю договор администратору...")
-    safe_name = re.sub(r"[^А-Яа-яA-Za-z0-9_-]+", "_", session["full_name"]).strip("_")[:40]
-    filename = f"dogovor_kv{session['apt_id']}_{safe_name}_signed_{int(time.time())}.pdf"
-    signed_pdf_path = OUTPUT_DIR / filename
+    safe_name = re.sub(r"[^А-Яа-яЁёA-Za-z0-9_-]+", "_", session["full_name"]).strip("_")[:40]
+    apt_title_raw = APARTMENTS.get(session["apt_id"], {}).get("title", f"kv{session['apt_id']}")
+    safe_apt = re.sub(r"[^А-Яа-яЁёA-Za-z0-9&-]+", "_", apt_title_raw).strip("_")[:25]
+    month_dir = CONTRACTS_DIR / now_ufa.strftime("%Y-%m")
+    month_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"{now_ufa:%Y-%m-%d}_{safe_apt}_{safe_name}_{now_ufa:%H%M}.pdf"
+    signed_pdf_path = month_dir / filename
 
     build_contract_pdf(session, signed_pdf_path, signed=True)
     bot.send_pdf_with_retry(
@@ -1178,6 +1226,7 @@ def complete_signature(bot: MaxBotClient, user_id: int, session: Dict[str, Any],
             f"• ФИО: {session['full_name']}\n"
             f"• Паспорт: {session.get('passport', '—')}\n"
             f"• Телефон: {phone}\n"
+            f"• E-mail: {session.get('email') or '—'}\n"
             f"• Даты: {session['checkin_date']} — {session['checkout_date']}\n"
             f"• Сервис: {session['booking_source']} | Сумма: {session['price']} руб.\n"
             f"• Подписан ПЭП: {session['signed_at']}"
@@ -1213,368 +1262,23 @@ def complete_signature(bot: MaxBotClient, user_id: int, session: Dict[str, Any],
         "checkin_date": session["checkin_date"],
         "checkout_date": session["checkout_date"],
         "booking_source": session.get("booking_source", ""),
+        "email": session.get("email", ""),
     }
+    try:
+        append_guest_to_excel({
+            "signed_at": session.get("signed_at", ""),
+            "full_name": session.get("full_name", ""),
+            "checkin_date": session.get("checkin_date", ""),
+            "checkout_date": session.get("checkout_date", ""),
+            "price": session.get("price", ""),
+            "phone": phone,
+            "email": session.get("email", ""),
+            "apt_title": apt.get("title", ""),
+            "booking_source": session.get("booking_source", ""),
+        })
+    except Exception as exc:
+        logger.warning("Не удалось записать гостя в Excel: %s", exc)
     USER_SESSIONS.pop(user_id, None)
-
-
-
-
-SKATING_2GIS_URL = "https://2gis.ru/ufa/search/%D0%9A%D0%B0%D1%82%D0%BA%D0%B8%20%D1%81%20%D0%BF%D1%80%D0%BE%D0%BA%D0%B0%D1%82%D0%BE%D0%BC%20%D0%BA%D0%BE%D0%BD%D1%8C%D0%BA%D0%BE%D0%B2"
-NEWYEAR_TREE_2GIS_URL = "https://2gis.ru/ufa/search/%D0%BD%D0%BE%D0%B2%D0%BE%D0%B3%D0%BE%D0%B4%D0%BD%D1%8F%D1%8F%20%D1%91%D0%BB%D0%BA%D0%B0?m=55.958761%2C54.735922%2F10.85"
-YANDEX_AFISHA_UFA_URL = "https://afisha.yandex.ru/ufa"
-
-TRASH_GROUP_LABELS = {
-    "zh": "156Ж (Жквартира и Жстудия)",
-    "a": "156А (Черника и Оливка)",
-    "grand": "Grand&Grand (Ибрагимова, 90/2)",
-}
-
-UPSELL_SERVICES: Dict[str, str] = {
-    "early_late": "⏰ Ранний заезд / поздний выезд",
-    "extend": "📅 Продлить проживание",
-    "cleaning": "🧹 Доп. уборка / смена белья",
-    "highchair": "🪑 Детский стульчик для кормления",
-    "slippers": "🥿 Тапочки — 100 ₽",
-    "dental": "🪥 Зубной набор — 50 ₽",
-}
-
-DEFAULT_UFA_AFISHA = (
-    "🎭 Куда сходить в Уфе — актуальная подборка iГости\n\n"
-    "🎄 Праздничные программы:\n"
-    "• Деревня Деда Мороза (парк Millennium, Дёма) — сеансы 13:00, 16:00 и 19:00, от 400–650 ₽ (0+).\n"
-    "• Ледовое шоу «Тайна семьи Деда Мороза» (Дворец спорта) — 3 января, от 750 ₽.\n"
-    "• Сказки в театрах (2–4 января): «Буратино-Remake» (Театр им. Гафури), «Летучий корабль» (Театр оперы и балета), «Дед Мороз и школа богатырей» (ГКЗ «Башкортостан»), от 300–500 ₽.\n\n"
-    "🎮 VR-клубы и арены:\n"
-    "• ZAGA-GAME (ТДК «Гостиный двор») — до 10 игроков, дети от 6 лет, от 400 ₽/чел.\n"
-    "• WARPOINT (ул. Свердлова, 90) — командные игры 5×5 до 10 чел., от 8 лет, от 900 ₽/чел.\n"
-    "• VR HAB (ул. Новожёнова, 9/2) — арена до 16 чел. с зоной отдыха, от 700 ₽/чел.\n\n"
-    "🎳 Игровые центры и боулинг:\n"
-    "• TeikaBoom (ТРЦ «Планета», ул. Энтузиастов, 20) — боулинг, батуты, лабиринты.\n"
-    "• «Мегаполис» (ул. Менделеева, 137) — боулинг, автоматы, кино.\n"
-    "• «Весёлый Роджер» (парк Якутова) — боулинг, автоматы и прогулка по парку.\n\n"
-    "🧖 Бани и тёплые бассейны:\n"
-    "• «Уфимские бани» (б-р Ибрагимова, 88, ТЦ «Три кита», 2 эт. — совсем рядом с квартирами!) — "
-    "большая парная, купель, джакузи, ресторан. Пн, ср–пт 12:00–24:00; вт (женский день), сб–вс 10:00–24:00.\n"
-    "• «Малина» (ул. Герцена, 53А) — парные, бассейн, бильярд (800–2 600 ₽/час).\n"
-    "• «Свояк» (ул. Энтузиастов, 3) — 5 залов, крытый бассейн, бильярд (1 000–1 800 ₽/час).\n"
-    "• За городом: «Берлога» (Кармаскалинский р-н), «Два Озера» (Нагаево), «Близкий круг» (Чесноковка).\n\n"
-    "🎟 Все концерты, кино, театры и билеты на ваши даты:\n"
-    "https://afisha.yandex.ru/ufa\n\n"
-    "Если нужна рекомендация под ваш вкус или время — нажмите «💬 Задать вопрос администратору»!"
-)
-
-DEFAULT_UFA_SIGHTS = (
-    "📸 Главные достопримечательности Уфы:\n\n"
-    "1. Парк им. И. Якутова (ул. Ленина, 65/3 — рядом с квартирами!) — прогулочные аллеи, озеро Солдатское, аттракционы и детская железная дорога.\n"
-    "2. Памятник Салавату Юлаеву — главный символ Башкортостана со смотровой площадкой и панорамой на реку Белую.\n"
-    "3. Арт-КВАДРАТ (ул. Чернышевского, 88) — модный городской квартал: кофейни, рестораны, стрит-арт и живая музыка.\n"
-    "4. Набережная реки Белой — просторный променад, прогулки у воды и красивые закаты.\n"
-    "5. Монумент Дружбы — историческая площадь, стела и смотровая площадка с видом на реку.\n"
-    "6. Мечеть «Ляля-Тюльпан» (ул. Комарова, 5) — известная мечеть-цветок с двумя бело-красными минаретами.\n"
-    "7. «Уфа-Арена» (ул. Ленина, 114) — главная ледовая арена города, домашняя площадка ХК «Салават Юлаев».\n"
-    "8. «Огни Уфы» (ул. 50-летия Октября, 19) — крупный развлекательный комплекс: концерты, стендап и шоу."
-)
-
-
-def load_trash_videos() -> Dict[str, str]:
-    if not TRASH_VIDEOS_DB_PATH.exists():
-        return {}
-    try:
-        data = json.loads(TRASH_VIDEOS_DB_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def save_trash_videos(data: Dict[str, str]) -> None:
-    TRASH_VIDEOS_DB_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def load_afisha_text() -> str:
-    if AFISHA_DB_PATH.exists():
-        try:
-            data = json.loads(AFISHA_DB_PATH.read_text(encoding="utf-8"))
-            txt = (data.get("text") or "").strip() if isinstance(data, dict) else ""
-            if txt:
-                return txt
-        except Exception:
-            pass
-    return DEFAULT_UFA_AFISHA
-
-
-def save_afisha_text(text: str) -> None:
-    AFISHA_DB_PATH.write_text(json.dumps({"text": text}, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def load_sights() -> List[Dict[str, str]]:
-    if not SIGHTS_DB_PATH.exists():
-        return []
-    try:
-        data = json.loads(SIGHTS_DB_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
-
-
-def save_sights(items: List[Dict[str, str]]) -> None:
-    SIGHTS_DB_PATH.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def build_faq_text(topic: str, apt_id: str) -> str:
-    apt_title = APARTMENTS.get(apt_id, {}).get("title", "квартиры")
-    if topic == "wifi":
-        if apt_id == "3":
-            return (
-                f"📶 Wi-Fi — «{apt_title}»\n\n"
-                "• Сеть: Vozduh\n"
-                "• Пароль: 6n5b4v3c2x1z\n\n"
-                "Также в квартире есть QR-код для быстрого подключения."
-            )
-        return (
-            f"📶 Wi-Fi — «{apt_title}»\n\n"
-            "• Сеть: vozduh\n"
-            "• Пароль: 6y5t4r3e2w1q"
-        )
-
-    if topic == "parking":
-        if apt_id == "3":
-            return (
-                f"🅿️ Парковка и въезд — «{apt_title}» (Ибрагимова, 90/2)\n\n"
-                "• Подъедьте к шлагбауму, нажмите кнопку «Секция А» и скажите: «На заселение в 476 кв.».\n"
-                "• В подъезде нажмите кнопку «Консьерж» и скажите: «На заселение в 476 кв.».\n"
-                "• В квартире вас ждёт магнит от шлагбаума и домофона — не забудьте оставить его при выезде!"
-            )
-        if apt_id in {"4", "5"}:
-            return (
-                f"🅿️ Парковка и въезд — «{apt_title}» (Пархоменко, 156А)\n\n"
-                "• Заезд во двор через шлагбаум по временной ссылке из сообщения выше.\n"
-                "• Если нужна свежая ссылка — нажмите «🔑 Запросить ссылку на шлагбаум».\n"
-                "• Свободные места во дворе дома; просьба не перекрывать выезды и контейнерную площадку."
-            )
-        return (
-            f"🅿️ Парковка и въезд — «{apt_title}» (Пархоменко, 156Ж)\n\n"
-            "• Заезд во двор через шлагбаум по временной ссылке из сообщения выше.\n"
-            "• Если нужна свежая ссылка — нажмите «🔑 Запросить ссылку на шлагбаум».\n"
-            "• Свободные места во дворе дома; просьба не перекрывать выезды и контейнерную площадку."
-        )
-
-    if topic == "appliances":
-        iron_line = (
-            "• Утюг и гладильная доска: в шкафу внутри квартиры."
-            if apt_id == "3"
-            else "• Утюг и гладильная доска: в общем шкафу в коридоре."
-        )
-        coffee_block = ""
-        if apt_id in {"1", "2", "3"}:
-            coffee_block = (
-                "\n\n☕ Кофеварка Kitfort KT-728 (капельная):\n"
-                "• Налейте холодную/комнатную кипячёную воду (не выше MAX; горячую воду и молоко заливать нельзя).\n"
-                "• Засыпьте молотый кофе в фильтр (~1 ч. л. с горкой на 130 мл).\n"
-                "• Нажмите «Пуск/Стоп». Автоподогрев работает ~40 минут, затем выключится сам."
-            )
-        return (
-            f"📺 Техника и быт — «{apt_title}»\n\n"
-            "🧺 Стирально-сушильная машина:\n"
-            "Если сушка не запускается — проверьте контейнер для воды (его нужно опорожнить). "
-            "Оптимальный режим: «Сушка в шкаф», уровень сушки — 3-я шкала (время окончания отобразится на дисплее).\n\n"
-            "🔥 Варочная панель: если не включается — возможно, включена защита от детей. Зажмите и удерживайте кнопку «замочек»/«ключик» до звукового сигнала.\n\n"
-            "• Фен: в тумбочке под раковиной в ванной.\n"
-            f"{iron_line}\n"
-            "• Горячая вода / бойлер: если отключили горячую воду и нужен бойлер — напишите администратору."
-            f"{coffee_block}"
-        )
-
-    if topic == "trash":
-        if apt_id == "3":
-            return (
-                f"🗑 Мусорные контейнеры — «{apt_title}»\n\n"
-                "Выйдите из подъезда 4 (секция А) во двор — контейнерная площадка отмечена на видео ниже.\n"
-                "Большая просьба не оставлять мусор после выезда 🙏"
-            )
-        if apt_id in {"4", "5"}:
-            return (
-                f"🗑 Мусорные контейнеры — «{apt_title}»\n\n"
-                "Выйдите из подъезда и пройдите вдоль дома — контейнерная площадка отмечена на видео ниже.\n"
-                "Большая просьба не оставлять мусор после выезда 🙏"
-            )
-        return (
-            f"🗑 Мусорные контейнеры — «{apt_title}»\n\n"
-            "Выйдите из подъезда и пройдите направо вдоль дома мимо парковки — за углом крытая контейнерная площадка.\n"
-            "Большая просьба не оставлять мусор после выезда 🙏"
-        )
-    return ""
-
-
-def build_nearby_text(apt_id: str) -> str:
-    apt_title = APARTMENTS.get(apt_id, {}).get("title", "квартиры")
-    if apt_id == "3":
-        cafe_block = (
-            "☕ Кофе и завтраки:\n"
-            "• «Не просто кофе» — б-р Ибрагимова, 90/2, 1 этаж (прямо в вашем доме!).\n"
-            "• Пекарня «Смена вкуса» — ул. Пархоменко, 156, 1 этаж (сырники, скрэмбл, каши, выпечка, кофе, ланчи).\n"
-            "• «Бистро Ланч» — ул. Пархоменко, 156, 3 этаж (ТЦ «ЯЙ», быстрый обед).\n"
-            "• «Брауни» — пекарня-кондитерская возле парка им. И. Якутова (ул. Ленина, 75 — свежая выпечка, десерты, завтраки).\n"
-            "• Кафе «Борисов» — ул. Пархоменко, 156Б."
-        )
-    else:
-        cafe_block = (
-            "☕ Кофе, завтраки и обед:\n"
-            "• Пекарня «Смена вкуса» — ул. Пархоменко, 156, 1 этаж (сырники, скрэмбл, каши, выпечка, кофе, ланчи).\n"
-            "• «Бистро Ланч» — ул. Пархоменко, 156, 3 этаж (ТЦ «ЯЙ», быстрый обед).\n"
-            "• «Не просто кофе» — б-р Ибрагимова, 90/2, 1 этаж (рядом в соседнем ЖК).\n"
-            "• «Брауни» — пекарня-кондитерская возле парка им. И. Якутова (ул. Ленина, 75 — свежая выпечка, десерты, завтраки).\n"
-            "• Кафе «Борисов» — ул. Пархоменко, 156Б."
-        )
-    return (
-        f"🍽 Где поесть и что рядом — «{apt_title}»\n\n"
-        f"{cafe_block}\n\n"
-        "✨ Необычные и видовые рестораны Уфы:\n"
-        "• «Вид сверху» — ул. 50 лет СССР, 34, 25 этаж (БЦ «Статус»). Панорамный ресторан и спортбар с видом на город с высоты ~100 м.\n"
-        "• «Pan Asia HoGo» (Хого) — ул. Октябрьской Революции, 3 (ежедневно 12:00–00:00). Первый в Уфе ресторан с конвейерным столом — готовите блюда прямо в своём котелке.\n"
-        "• «Sky Lounge» — ул. Цюрупы, 7, 8 этаж (крыша отеля Sheratonplaza). Панорамный вид на центр и Забелье, коктейли.\n"
-        "• «Высота 22» — ул. Менделеева, 160/9. Панорамный ресторанный комплекс на высоте.\n\n"
-        "🛒 Продукты и покупки (всё рядом — ТЦ «ЯЙ», ул. Пархоменко, 156):\n"
-        "• Гипермаркет «Лента» — 1 этаж, ежедневно 08:00–23:00.\n"
-        "• Банкоматы на 1 этаже: Т-Банк, Сбербанк, Уралсиб, Газпромбанк.\n"
-        "• DNS (техника, 2 этаж), Rich Family (детские товары) и фудкорт (3 этаж).\n\n"
-        "💊 Аптеки:\n"
-        "• «Фармленд» — ул. Пархоменко, 156, 1 этаж (08:00–23:00).\n"
-        "• «Фармленд» (круглосуточная 24/7) — ул. Айская, 72.\n\n"
-        "💡 Нужны ближайшие супермаркеты или доставка? Нажмите «🛒 Продукты» ниже!"
-    )
-
-
-def build_groceries_text(apt_id: str) -> str:
-    apt_title = APARTMENTS.get(apt_id, {}).get("title", "квартиры")
-    if apt_id == "3":
-        header_note = "Ближе всего к Grand&Grand (б-р Ибрагимова, 90/2) — «Монетка», «Лента» и доставка «Самокат»:"
-    else:
-        header_note = "Ближе всего к квартирам на ул. Пархоменко — гипермаркет «Лента» (ТЦ «ЯЙ») и доставка «Самокат»:"
-    return (
-        f"🛒 Продукты рядом — «{apt_title}»\n"
-        f"{header_note}\n\n"
-        "• Гипермаркет «Лента» — ул. Пархоменко, 156, 1 этаж (ТЦ «ЯЙ»), ежедневно 08:00–23:00. "
-        "Большой выбор продуктов, готовая еда, рядом банкоматы и аптека.\n"
-        "• «Монетка» — б-р Ибрагимова, 88, 1 этаж (ТЦ «Три кита»), ежедневно 08:00–23:00. "
-        "Ближайшая к Grand&Grand! (Ещё одна: б-р Ибрагимова, 19А.)\n"
-        "• «Чижик» — б-р Ибрагимова, 57, 1 этаж, ежедневно 09:00–21:00. "
-        "Выгодные цены на базовые продукты.\n"
-        "• «Пятёрочка» — б-р Ибрагимова, 21, ежедневно 08:00–23:00. "
-        "(Обратите внимание: старая точка на ул. Пархоменко, 156/1 закрыта.)\n"
-        "• «Самокат» — быстрая доставка продуктов и готовой еды от 15 минут прямо до двери "
-        "через приложение «Самокат» (даркстор рядом, на б-р Ибрагимова, 88)."
-    )
-
-
-def build_guest_faq_rows(apt_id: str) -> List[List[Dict[str, str]]]:
-    return [
-        [
-            {"type": "callback", "text": "📶 Wi-Fi", "payload": f"faq:wifi:{apt_id}"},
-            {"type": "callback", "text": "🅿️ Парковка", "payload": f"faq:parking:{apt_id}"},
-        ],
-        [
-            {"type": "callback", "text": "📺 Техника и быт", "payload": f"faq:appliances:{apt_id}"},
-            {"type": "callback", "text": "🗑 Мусорные контейнеры", "payload": f"faq:trash:{apt_id}"},
-        ],
-        [
-            {"type": "callback", "text": "➕ Доп. услуги", "payload": f"upsell_menu:{apt_id}"},
-            {"type": "callback", "text": "🎭 Афиша Уфы", "payload": f"afisha:view:{apt_id}"},
-        ],
-        [
-            {"type": "callback", "text": "🍽 Где поесть / рядом", "payload": f"nearby:view:{apt_id}"},
-            {"type": "callback", "text": "📸 Достопримечательности", "payload": f"sights:view:{apt_id}"},
-        ],
-        [
-            {"type": "callback", "text": "🛒 Продукты", "payload": f"groceries:view:{apt_id}"},
-        ],
-        [
-            {"type": "link", "text": "⛸ Покататься на коньках", "url": SKATING_2GIS_URL},
-            {"type": "link", "text": "🎄 Новогодняя ёлка в Уфе", "url": NEWYEAR_TREE_2GIS_URL},
-        ],
-    ]
-
-
-def send_guest_welcome_menu(bot: MaxBotClient, guest_id: int, apt_id: str, info: Dict[str, Any]) -> None:
-    """Отправляет приветственное сообщение и основное меню кнопок после входа гостя в квартиру."""
-    apt_title = APARTMENTS.get(apt_id, {}).get("title", "квартиру")
-    _, co_t = get_apt_times(apt_id)
-    greeting = extract_greeting_name(info.get("full_name", ""))
-    name_part = f", {greeting}" if greeting else ""
-    welcome_text = (
-        f"🏠 Добро пожаловать в «{apt_title}»{name_part}!\n"
-        "Рады, что вы успешно заселились — располагайтесь и отдыхайте! ✨\n\n"
-        "Ниже собрали всё полезное на время проживания: Wi-Fi, парковка, техника, "
-        "мусорные контейнеры, продукты, доп. услуги, афиша, места рядом и связь с администратором.\n\n"
-        f"Когда освободите квартиру, пожалуйста, нажмите «✅ Я выехал» (выезд до {co_t})."
-    )
-    buttons: List[List[Dict[str, str]]] = []
-    buttons.extend(build_guest_faq_rows(apt_id))
-    buttons.append([{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{apt_id}"}])
-    buttons.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id}"}])
-    bot.send_message(user_id=guest_id, text=welcome_text, buttons=buttons)
-
-
-def ttlock_unlock_watcher_loop(bot: MaxBotClient) -> None:
-    """Раз в 40 сек проверяет журнал открытий TTLock и шлёт приветствие + меню после входа по коду."""
-    while True:
-        time.sleep(40)
-        if not ttlock_client.is_configured:
-            continue
-        try:
-            bookings = load_bookings()
-            now_ms = int(time.time() * 1000)
-            changed = False
-            for guest_id_str, rec in list(bookings.items()):
-                if not isinstance(rec, dict):
-                    continue
-                if rec.get("welcome_sent") or rec.get("checked_out"):
-                    continue
-                passcode = str(rec.get("ttlock_passcode") or "").strip()
-                lock_ids = rec.get("ttlock_lock_ids") or []
-                if not passcode or not lock_ids:
-                    continue
-                approved_ts = float(rec.get("approved_ts") or 0)
-                if not approved_ts or time.time() - approved_ts > 7 * 24 * 3600:
-                    continue
-                apt_door_lock_id = int(lock_ids[-1])
-                start_ms = int((approved_ts - 300) * 1000)
-                try:
-                    records = ttlock_client.list_lock_records(apt_door_lock_id, start_ms=start_ms, end_ms=now_ms, page_size=50)
-                except Exception as exc:
-                    logger.warning("TTLock lockRecord ошибка (lock_id=%s): %s", apt_door_lock_id, exc)
-                    continue
-                matched = False
-                for r in records:
-                    if not isinstance(r, dict):
-                        continue
-                    r_pwd = str(r.get("keyboardPwd") or "").strip()
-                    r_type = r.get("recordType")
-                    r_ok = r.get("success", 1)
-                    if r_pwd == passcode and r_type == 4 and r_ok == 1:
-                        matched = True
-                        break
-                if matched:
-                    guest_id = int(guest_id_str)
-                    apt_id = str(rec.get("apt_id") or "")
-                    try:
-                        send_guest_welcome_menu(bot, guest_id, apt_id, rec)
-                        rec["welcome_sent"] = True
-                        rec["welcome_sent_at"] = datetime.now(UFA_TZ).strftime("%d.%m.%Y %H:%M")
-                        changed = True
-                        apt_title = APARTMENTS.get(apt_id, {}).get("title", apt_id)
-                        notify_txt = (
-                            f"🔑 Гость {rec.get('full_name', '')} открыл дверь кодом в «{apt_title}» — "
-                            "отправил приветственное сообщение и основное меню."
-                        )
-                        logger.info(notify_txt)
-                        if ADMIN_USER_ID.isdigit():
-                            bot.send_message(user_id=int(ADMIN_USER_ID), text=notify_txt)
-                    except Exception as exc:
-                        logger.warning("Не удалось отправить приветствие гостю %s: %s", guest_id, exc)
-            if changed:
-                save_bookings(bookings)
-        except Exception as exc:
-            logger.warning("Ошибка в цикле отслеживания TTLock: %s", exc)
 
 
 def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
@@ -1643,7 +1347,7 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     session["step"] = "price"
                     bot.send_message(
                         user_id=user_id,
-                        text="Шаг 7 из 7. Укажите общую стоимость проживания в рублях (как в сервисе бронирования, например: 12000):",
+                        text="Шаг 7 из 8. Укажите общую стоимость проживания в рублях (как в сервисе бронирования, например: 12000):",
                     )
         elif payload.startswith("admin:approve:"):
             guest_id_str = payload.split(":", 2)[2]
@@ -1657,7 +1361,6 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     msg_lines = [f"Здравствуйте, {greeting}! Ваш договор одобрен. Добро пожаловать!"]
 
                     lock_ids = get_apartment_lock_ids(apt_id)
-                    generated_code = ""
                     if ttlock_client.is_configured and lock_ids:
                         try:
                             code_val, start_lbl, end_lbl = generate_guest_passcode_for_locks(
@@ -1668,7 +1371,6 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                                 checkout_str=info.get("checkout_date", ""),
                                 apt_id=apt_id,
                             )
-                            generated_code = str(code_val).strip()
                             msg_lines.append(
                                 f"\n🔑 Ваш код от входной двери: {code_val}#\n"
                                 f"(Обязательно нажмите символ # после цифр.)\n"
@@ -1693,16 +1395,11 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     APPROVED_GUESTS[guest_id] = info
                     # Сохраняем бронь в /app/data/bookings.json для автонапоминаний и кнопки «Я выехал»
                     bookings = load_bookings()
-                    has_auto_welcome = bool(generated_code and lock_ids)
                     bookings[str(guest_id)] = {
                         **info,
                         "checked_out": False,
                         "reminded_morning": False,
                         "reminded_late": False,
-                        "ttlock_passcode": generated_code,
-                        "ttlock_lock_ids": lock_ids,
-                        "approved_ts": time.time(),
-                        "welcome_sent": not has_auto_welcome,
                         "approved_at": datetime.now(UFA_TZ).strftime("%d.%m.%Y %H:%M"),
                     }
                     save_bookings(bookings)
@@ -1710,24 +1407,16 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     instruction = CHECKIN_INSTRUCTIONS.get(apt_id, "")
                     if instruction:
                         msg_lines.append("\n" + instruction)
+                    msg_lines.append(
+                        "\n🔐 Когда освободите квартиру, пожалуйста, нажмите кнопку «✅ Я выехал» ниже — "
+                        "это сразу запустит проверку номера и ускорит возврат вашего залога!"
+                    )
 
                     buttons = []
                     if apt_id != "3":  # В Grand&Grand (б-р Ибрагимова, 90/2) заезд по инструкции, магниты в квартире
-                        buttons.append([{"type": "callback", "text": "🔑 Запросить ссылку на шлагбаум", "payload": f"req_intercom:{apt_id}"}])
-                    if has_auto_welcome:
-                        msg_lines.append(
-                            "\n✨ Как только вы откроете входную дверь своим кодом, я сразу пришлю "
-                            "приветствие и все полезные кнопки (Wi-Fi, парковка, техника, продукты, афиша и т. д.)."
-                        )
-                        buttons.append([{"type": "callback", "text": "✅ Я уже в квартире", "payload": f"guest:entered:{apt_id}"}])
-                    else:
-                        msg_lines.append(
-                            "\n🔐 Когда освободите квартиру, пожалуйста, нажмите кнопку «✅ Я выехал» ниже — "
-                            "это сразу запустит проверку номера и ускорит возврат вашего залога!"
-                        )
-                        buttons.extend(build_guest_faq_rows(apt_id))
-                        buttons.append([{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{apt_id}"}])
-                        buttons.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id}"}])
+                        buttons.append([{"type": "callback", "text": "🔑 Запросить ссылку на домофон/шлагбаум", "payload": f"req_intercom:{apt_id}"}])
+                    buttons.append([{"type": "callback", "text": "✅ Я выехал", "payload": f"guest:checkout:{apt_id}"}])
+                    buttons.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id}"}])
                     bot.send_message(
                         user_id=guest_id,
                         text="\n".join(msg_lines),
@@ -1965,117 +1654,6 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
             ADMIN_GUEST_REPLY.pop(user_id, None)
             bot.send_message(user_id=user_id, text="Ответ гостю отменён.")
             return
-        elif payload.startswith("guest:entered:"):
-            bookings = load_bookings()
-            rec = bookings.get(str(user_id)) or {}
-            apt_id = payload.split(":", 2)[2] if payload.count(":") >= 2 else ""
-            apt_id = apt_id or rec.get("apt_id", "")
-            send_guest_welcome_menu(bot, user_id, apt_id, rec)
-            if str(user_id) in bookings and not bookings[str(user_id)].get("welcome_sent"):
-                bookings[str(user_id)]["welcome_sent"] = True
-                bookings[str(user_id)]["welcome_sent_at"] = datetime.now(UFA_TZ).strftime("%d.%m.%Y %H:%M")
-                save_bookings(bookings)
-            return
-        elif payload.startswith("faq:"):
-            parts = payload.split(":")
-            topic = parts[1] if len(parts) > 1 else ""
-            apt_id = parts[2] if len(parts) > 2 else ""
-            rec = load_bookings().get(str(user_id)) or {}
-            apt_id = apt_id or rec.get("apt_id", "")
-            faq_text = build_faq_text(topic, apt_id)
-            if faq_text:
-                nav_rows = build_guest_faq_rows(apt_id)
-                nav_rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id or '0'}"}])
-                bot.send_message(user_id=user_id, text=faq_text, buttons=nav_rows)
-                if topic == "trash":
-                    grp = "grand" if apt_id == "3" else ("a" if apt_id in {"4", "5"} else "zh")
-                    trash_tok = load_trash_videos().get(grp, "")
-                    if trash_tok:
-                        try:
-                            bot.send_message(
-                                user_id=user_id,
-                                text=f"📹 Как пройти к мусорным контейнерам ({TRASH_GROUP_LABELS.get(grp, '')})",
-                                file_token=trash_tok,
-                                media_type="video",
-                            )
-                        except Exception as exc:
-                            logger.warning("Не удалось отправить видео мусорки (%s): %s", grp, exc)
-            return
-        elif payload.startswith("upsell_menu:"):
-            apt_id = payload.split(":", 1)[1] or (load_bookings().get(str(user_id)) or {}).get("apt_id", "")
-            u_rows = [
-                [{"type": "callback", "text": label, "payload": f"upsell_req:{key}:{apt_id}"}]
-                for key, label in UPSELL_SERVICES.items()
-            ]
-            u_rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id or '0'}"}])
-            bot.send_message(
-                user_id=user_id,
-                text="➕ Дополнительные услуги — выберите нужную, и администратор сразу ответит по наличию и стоимости:",
-                buttons=u_rows,
-            )
-            return
-        elif payload.startswith("upsell_req:"):
-            parts = payload.split(":", 2)
-            key = parts[1] if len(parts) > 1 else ""
-            apt_id = parts[2] if len(parts) > 2 else ""
-            label = UPSELL_SERVICES.get(key, key)
-            rec = load_bookings().get(str(user_id)) or {}
-            apt_id = apt_id or rec.get("apt_id", "")
-            apt_title = APARTMENTS.get(apt_id, {}).get("title", "Не указана")
-            gname = rec.get("full_name") or user.get("first_name", "Гость")
-            bot.send_message(
-                user_id=user_id,
-                text=f"✅ Запрос на «{label}» отправлен администратору! Скоро с вами свяжемся.",
-            )
-            if ADMIN_USER_ID.isdigit():
-                bot.send_message(
-                    user_id=int(ADMIN_USER_ID),
-                    text=f"➕ Запрос доп. услуги\nКвартира: {apt_title}\nГость: {gname}\nУслуга: {label}",
-                )
-            return
-        elif payload.startswith("afisha:view:"):
-            apt_id = payload.split(":", 2)[2] if payload.count(":") >= 2 else ""
-            apt_id = apt_id or (load_bookings().get(str(user_id)) or {}).get("apt_id", "")
-            nav_rows = [[{"type": "link", "text": "🎟 Открыть Яндекс Афишу Уфы", "url": YANDEX_AFISHA_UFA_URL}]]
-            nav_rows.extend(build_guest_faq_rows(apt_id))
-            nav_rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id or '0'}"}])
-            bot.send_message(user_id=user_id, text=load_afisha_text(), buttons=nav_rows)
-            return
-        elif payload.startswith("nearby:view:"):
-            apt_id = payload.split(":", 2)[2] if payload.count(":") >= 2 else ""
-            apt_id = apt_id or (load_bookings().get(str(user_id)) or {}).get("apt_id", "")
-            nav_rows = build_guest_faq_rows(apt_id)
-            nav_rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id or '0'}"}])
-            bot.send_message(user_id=user_id, text=build_nearby_text(apt_id), buttons=nav_rows)
-            return
-        elif payload.startswith("groceries:view:"):
-            apt_id = payload.split(":", 2)[2] if payload.count(":") >= 2 else ""
-            apt_id = apt_id or (load_bookings().get(str(user_id)) or {}).get("apt_id", "")
-            nav_rows = build_guest_faq_rows(apt_id)
-            nav_rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id or '0'}"}])
-            bot.send_message(user_id=user_id, text=build_groceries_text(apt_id), buttons=nav_rows)
-            return
-        elif payload.startswith("sights:view:"):
-            apt_id = payload.split(":", 2)[2] if payload.count(":") >= 2 else ""
-            apt_id = apt_id or (load_bookings().get(str(user_id)) or {}).get("apt_id", "")
-            nav_rows = build_guest_faq_rows(apt_id)
-            nav_rows.append([{"type": "callback", "text": "💬 Задать вопрос администратору", "payload": f"guest:ask_admin:{apt_id or '0'}"}])
-            sights = load_sights()
-            if sights:
-                for idx, item in enumerate(sights, start=1):
-                    try:
-                        bot.send_message(
-                            user_id=user_id,
-                            text=(item.get("caption") or f"Достопримечательность Уфы #{idx}")[:1024],
-                            file_token=item["token"],
-                            media_type="image",
-                        )
-                    except Exception as exc:
-                        logger.warning("Не удалось отправить фото достопримечательности #%s: %s", idx, exc)
-                bot.send_message(user_id=user_id, text="Куда хотите заглянуть ещё? Выберите раздел ниже:", buttons=nav_rows)
-            else:
-                bot.send_message(user_id=user_id, text=DEFAULT_UFA_SIGHTS, buttons=nav_rows)
-            return
         elif payload.startswith("req_intercom:"):
             apt_id = payload.split(":", 1)[1]
             apt_info = APARTMENTS.get(apt_id, {})
@@ -2214,6 +1792,11 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
         elif payload == "confirm:edit_menu":
             if session:
                 show_edit_menu(bot, user_id)
+        elif payload == "email:skip":
+            if session:
+                session["email"] = ""
+                show_confirmation(bot, user_id, session)
+            return
         elif payload == "edit:back":
             if session:
                 show_confirmation(bot, user_id, session)
@@ -2246,6 +1829,13 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
             elif field == "price":
                 session["step"] = "price"
                 bot.send_message(user_id=user_id, text="Введите исправленную стоимость проживания в рублях:")
+            elif field == "email":
+                session["step"] = "email"
+                bot.send_message(
+                    user_id=user_id,
+                    text="Введите исправленный e-mail (электронную почту, например: name@mail.ru):",
+                    buttons=[[{"type": "callback", "text": "Оставить пустым", "payload": "email:skip"}]],
+                )
         return
 
     # 3. Текстовое сообщение от гостя
@@ -2273,47 +1863,6 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                 return
 
         is_admin = ADMIN_USER_ID.isdigit() and str(user_id) == ADMIN_USER_ID
-        if is_admin and user_id in ADMIN_TRASH_UPLOAD:
-            if text.strip().lower() in {"/cancel", "отмена"}:
-                ADMIN_TRASH_UPLOAD.pop(user_id, None)
-                bot.send_message(user_id=user_id, text="Загрузка видео мусорных контейнеров отменена.")
-                return
-            vid_att = next((a for a in attachments if a.get("type") in {"video", "file"}), None)
-            if vid_att:
-                vtoken = (vid_att.get("payload") or {}).get("token")
-                if vtoken:
-                    grp = ADMIN_TRASH_UPLOAD.pop(user_id)
-                    tv = load_trash_videos()
-                    tv[grp] = vtoken
-                    save_trash_videos(tv)
-                    bot.send_message(user_id=user_id, text=f"✅ Видео мусорных контейнеров сохранено для «{TRASH_GROUP_LABELS.get(grp, grp)}»!")
-                    return
-
-        if is_admin and user_id in ADMIN_AFISHA_EDIT and text:
-            if text.strip().lower() in {"/cancel", "отмена"}:
-                ADMIN_AFISHA_EDIT.pop(user_id, None)
-                bot.send_message(user_id=user_id, text="Обновление афиши отменено.")
-                return
-            ADMIN_AFISHA_EDIT.pop(user_id, None)
-            save_afisha_text(text.strip())
-            bot.send_message(user_id=user_id, text="✅ Афиша Уфы обновлена!")
-            return
-
-        if is_admin and user_id in ADMIN_SIGHT_UPLOAD:
-            if text.strip().lower() in {"/cancel", "отмена", "готово"}:
-                ADMIN_SIGHT_UPLOAD.pop(user_id, None)
-                bot.send_message(user_id=user_id, text=f"✅ Загрузка достопримечательностей завершена. Всего фото: {len(load_sights())}.")
-                return
-            img_att = next((a for a in attachments if a.get("type") == "image"), None)
-            if img_att:
-                itoken = (img_att.get("payload") or {}).get("token")
-                if itoken:
-                    items = load_sights()
-                    items.append({"token": itoken, "caption": text.strip() or f"Достопримечательность Уфы #{len(items) + 1}"})
-                    save_sights(items)
-                    bot.send_message(user_id=user_id, text=f"📸 Фото #{len(items)} сохранено! Пришлите следующее или напишите «готово».")
-                    return
-
         if is_admin and user_id in ADMIN_VIDEO_UPLOAD:
             if text.strip().lower() in {"/done", "готово"}:
                 apt_id = ADMIN_VIDEO_UPLOAD.pop(user_id)
@@ -2546,9 +2095,75 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     "• /setvideo 1..5 — добавить видеоинструкции для квартиры\n"
                     "• /videos — сколько видео сохранено по каждой квартире\n"
                     "• /clearvideo 1..5 — удалить видео квартиры (чтобы перезалить)\n"
-                    "• /done — завершить загрузку видео"
+                    "• /done — завершить загрузку видео\n"
+                    "• /contracts — архив подписанных договоров (или /contracts ГГГГ-ММ — скачать ZIP)\n"
+                    "• /excel — скачать Excel-таблицу со всеми гостями"
                 ),
             )
+            return
+
+        if is_admin and text.strip().lower() == "/excel":
+            target_file = GUESTS_XLSX_PATH if GUESTS_XLSX_PATH.exists() else (GUESTS_CSV_PATH if GUESTS_CSV_PATH.exists() else None)
+            if not target_file:
+                bot.send_message(user_id=user_id, text="Таблица гостей пока пуста — она создастся автоматически после первого подписанного договора.")
+                return
+            try:
+                bot.send_pdf_with_retry(
+                    user_id=user_id,
+                    text=f"📊 Актуальная таблица гостей ({target_file.name}).",
+                    file_path=target_file,
+                )
+            except Exception as exc:
+                bot.send_message(user_id=user_id, text=f"Не удалось отправить таблицу: {exc}")
+            return
+
+        if is_admin and text.strip().lower().startswith("/contracts"):
+            parts = text.strip().split()
+            if len(parts) >= 2:
+                month_arg = parts[1].strip()
+                if not re.match(r"^\d{4}-\d{2}$", month_arg):
+                    bot.send_message(user_id=user_id, text="Укажите месяц в формате ГГГГ-ММ, например: /contracts 2026-12")
+                    return
+                target_dir = CONTRACTS_DIR / month_arg
+                pdfs = sorted(target_dir.glob("*.pdf")) if target_dir.exists() else []
+                if not pdfs:
+                    bot.send_message(user_id=user_id, text=f"За {month_arg} сохранённых подписанных договоров не найдено.")
+                    return
+                zip_path = OUTPUT_DIR / f"contracts_{month_arg}.zip"
+                with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for pdf_file in pdfs:
+                        zf.write(pdf_file, arcname=pdf_file.name)
+                try:
+                    bot.send_pdf_with_retry(
+                        user_id=user_id,
+                        text=f"📁 Архив подписанных договоров за {month_arg} ({len(pdfs)} шт.).",
+                        file_path=zip_path,
+                    )
+                except Exception as exc:
+                    bot.send_message(user_id=user_id, text=f"Не удалось отправить архив: {exc}")
+                return
+            # Без аргумента — сводка по месяцам и последние 10 договоров
+            months = sorted([d for d in CONTRACTS_DIR.iterdir() if d.is_dir()], reverse=True)
+            if not months:
+                bot.send_message(user_id=user_id, text="Архив подписанных договоров пока пуст (папка: /app/data/contracts/).")
+                return
+            all_pdfs = []
+            lines = ["📁 Архив подписанных договоров (/app/data/contracts/):"]
+            for md in months:
+                pdfs = sorted(md.glob("*.pdf"), reverse=True)
+                if pdfs:
+                    lines.append(f"• {md.name}: {len(pdfs)} шт.")
+                    all_pdfs.extend(pdfs)
+            if not all_pdfs:
+                bot.send_message(user_id=user_id, text="Архив подписанных договоров пока пуст.")
+                return
+            all_pdfs.sort(key=lambda f: f.name, reverse=True)
+            lines.append("\nПоследние договоры:")
+            for f in all_pdfs[:10]:
+                kb = max(1, f.stat().st_size // 1024)
+                lines.append(f"• {f.name} ({kb} КБ)")
+            lines.append("\nЧтобы скачать ZIP за месяц, отправьте: /contracts ГГГГ-ММ")
+            bot.send_message(user_id=user_id, text="\n".join(lines))
             return
 
         if is_admin and text.strip().lower() == "/videos":
@@ -2557,46 +2172,6 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
             for aid, apt in APARTMENTS.items():
                 lines.append(f"• {aid}. {apt['title']}: {len(all_v.get(aid, []))} шт.")
             bot.send_message(user_id=user_id, text="\n".join(lines))
-            return
-
-        if is_admin and text.strip().lower().startswith("/settrash"):
-            parts = text.split()
-            grp = parts[1].lower() if len(parts) > 1 else ""
-            if grp not in TRASH_GROUP_LABELS:
-                bot.send_message(
-                    user_id=user_id,
-                    text=(
-                        "Укажите группу квартир:\n"
-                        "• /settrash zh — 156Ж (Жквартира и Жстудия)\n"
-                        "• /settrash a — 156А (Черника и Оливка)\n"
-                        "• /settrash grand — Grand&Grand (Ибрагимова, 90/2)"
-                    ),
-                )
-            else:
-                ADMIN_TRASH_UPLOAD[user_id] = grp
-                bot.send_message(user_id=user_id, text=f"Отправьте видео мусорных контейнеров для «{TRASH_GROUP_LABELS[grp]}» (для отмены — /cancel).")
-            return
-
-        if is_admin and text.strip().lower().startswith("/setafisha"):
-            ADMIN_AFISHA_EDIT[user_id] = True
-            bot.send_message(user_id=user_id, text="Отправьте новый текст для раздела «🎭 Афиша Уфы» (для отмены — /cancel).")
-            return
-
-        if is_admin and text.strip().lower().startswith("/clearafisha"):
-            if AFISHA_DB_PATH.exists():
-                AFISHA_DB_PATH.unlink()
-            bot.send_message(user_id=user_id, text="✅ Ручная афиша очищена — снова показывается встроенная подборка.")
-            return
-
-        if is_admin and text.strip().lower().startswith("/setsight"):
-            ADMIN_SIGHT_UPLOAD[user_id] = True
-            bot.send_message(user_id=user_id, text="Отправляйте фото достопримечательностей с подписью (когда закончите — напишите «готово»).")
-            return
-
-        if is_admin and text.strip().lower().startswith("/clearsights"):
-            if SIGHTS_DB_PATH.exists():
-                SIGHTS_DB_PATH.unlink()
-            bot.send_message(user_id=user_id, text="✅ Фото достопримечательностей очищены — снова показывается текстовый список.")
             return
 
         if is_admin and text.strip().lower().startswith("/setvideo"):
@@ -2711,7 +2286,7 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                 show_confirmation(bot, user_id, session)
             else:
                 session["step"] = "passport"
-                bot.send_message(user_id=user_id, text="Шаг 2 из 7. Укажите серию и номер паспорта (например: 8012 345678):")
+                bot.send_message(user_id=user_id, text="Шаг 2 из 8. Укажите серию и номер паспорта (например: 8012 345678):")
 
         elif step == "passport":
             compact = re.sub(r"\s+", "", text)
@@ -2730,7 +2305,7 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                 bot.send_message(
                     user_id=user_id,
                     text=(
-                        "Шаг 3 из 7. Пришлите, пожалуйста, фото разворота паспорта "
+                        "Шаг 3 из 8. Пришлите, пожалуйста, фото разворота паспорта "
                         "(страницы с фотографией и основными данными) для подтверждения личности при заселении:"
                     ),
                 )
@@ -2753,7 +2328,7 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                 show_confirmation(bot, user_id, session)
             else:
                 session["step"] = "checkin_date"
-                bot.send_message(user_id=user_id, text="Шаг 4 из 7. Укажите дату заезда (например: 15.12.2026):")
+                bot.send_message(user_id=user_id, text="Шаг 4 из 8. Укажите дату заезда (например: 15.12.2026):")
 
         elif step == "checkin_date":
             dt = parse_date(text)
@@ -2783,7 +2358,7 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     show_confirmation(bot, user_id, session)
             else:
                 session["step"] = "checkout_date"
-                bot.send_message(user_id=user_id, text="Шаг 5 из 7. Укажите дату выезда (например: 18.12.2026):")
+                bot.send_message(user_id=user_id, text="Шаг 5 из 8. Укажите дату выезда (например: 18.12.2026):")
 
         elif step == "checkout_date":
             dt = parse_date(text)
@@ -2815,7 +2390,7 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                 session["step"] = "price"
                 bot.send_message(
                     user_id=user_id,
-                    text="Шаг 7 из 7. Укажите общую стоимость проживания в рублях (как в сервисе бронирования, например: 12000):",
+                    text="Шаг 7 из 8. Укажите общую стоимость проживания в рублях (как в сервисе бронирования, например: 12000):",
                 )
 
         elif step == "price":
@@ -2824,6 +2399,26 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                 bot.send_message(user_id=user_id, text="Пожалуйста, введите стоимость числом (например: 12000):")
                 return
             session["price"] = price_str
+            if is_edit:
+                show_confirmation(bot, user_id, session)
+            else:
+                session["step"] = "email"
+                bot.send_message(
+                    user_id=user_id,
+                    text="Шаг 8 из 8. Укажите ваш e-mail (электронную почту, например: name@mail.ru):",
+                    buttons=[[{"type": "callback", "text": "Пропустить", "payload": "email:skip"}]],
+                )
+
+        elif step == "email":
+            email_val = normalize_email(text)
+            if not email_val:
+                bot.send_message(
+                    user_id=user_id,
+                    text="Похоже, адрес указан с опечаткой. Введите корректный e-mail (например: name@mail.ru) или нажмите «Пропустить»:",
+                    buttons=[[{"type": "callback", "text": "Пропустить", "payload": "email:skip"}]],
+                )
+                return
+            session["email"] = email_val
             show_confirmation(bot, user_id, session)
 
         elif step == "confirm":
@@ -2961,7 +2556,6 @@ def main() -> None:
     bot = MaxBotClient(BOT_TOKEN)
     marker: Optional[int] = None
     threading.Thread(target=checkout_reminder_loop, args=(bot,), daemon=True).start()
-    threading.Thread(target=ttlock_unlock_watcher_loop, args=(bot,), daemon=True).start()
     logger.info("Бот запущен (Long Polling + напоминания о выезде). Ожидание сообщений...")
 
     while True:
