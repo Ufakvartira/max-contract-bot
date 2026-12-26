@@ -2082,7 +2082,7 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                 src_hint = f"в сервисе «{src_name}»" if src_name and src_name not in {"Напрямую", "Другой сервис"} else "в сервисе по бронированию"
                 guest_greeting = extract_greeting_name(rec.get("full_name", ""))
                 if not guest_greeting or guest_greeting == "гость":
-                    guest_greeting = (user.get("first_name") or "").strip() or "Дорогой гость"
+                    guest_greeting = ((cb.get("user") or {}).get("first_name") or "").strip() or "Дорогой гость"
                 if str(user_id) in bookings:
                     bookings[str(user_id)]["coupon_issued"] = True
                     save_bookings(bookings)
@@ -2132,7 +2132,7 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                         "Заранее благодарю! 🙏\n"
                         "Чтобы воспользоваться скидкой 10% в следующий раз — просто пришлите этот купон при прямой брони!\n\n"
                         "🌐 ЗАБРОНИРОВАТЬ НАПРЯМУЮ (без комиссий):\n"
-                        "👉 http://igosti.ru\n"
+                        "👉 https://igosti.ru\n"
                         "📞 Или по телефону: 89273379436 (Владимир)\n\n"
                         "До новых встреч! 🤝"
                     ),
@@ -3480,6 +3480,9 @@ def main() -> None:
     threading.Thread(target=checkout_reminder_loop, args=(bot,), daemon=True).start()
     threading.Thread(target=ttlock_unlock_watcher_loop, args=(bot,), daemon=True).start()
     logger.info("Бот запущен (Long Polling + напоминания о выезде). Ожидание сообщений...")
+
+    from max_lead_endpoint import start_lead_server
+    start_lead_server()
 
     while True:
         try:

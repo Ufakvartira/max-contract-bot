@@ -30,12 +30,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List
 
 import requests
+import urllib3
 
 ALLOWED_ORIGIN = os.getenv("ALLOWED_ORIGIN", "https://ufakvartira.github.io").rstrip("/")
-MAX_BOT_TOKEN = os.getenv("MAX_BOT_TOKEN", "")
-MAX_ADMIN_USER_ID = os.getenv("MAX_ADMIN_USER_ID", "")
+MAX_BOT_TOKEN = os.getenv("MAX_BOT_TOKEN") or os.getenv("BOT_TOKEN", "")
+MAX_ADMIN_USER_ID = os.getenv("MAX_ADMIN_USER_ID") or os.getenv("ADMIN_USER_ID", "102548514")
 LEAD_PORT = int(os.getenv("LEAD_PORT") or os.getenv("PORT") or "8080")
-MAX_API_BASE = os.getenv("MAX_API_BASE", "https://platform-api.max.ru").rstrip("/")
+MAX_API_BASE = os.getenv("MAX_API_BASE", "https://platform-api2.max.ru").rstrip("/")
+VERIFY_SSL = os.getenv("VERIFY_SSL", "0").strip().lower() in {"1", "true", "yes"}
+if not VERIFY_SSL:
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # Простая защита от спама: не более 5 заявок за 10 минут с одного IP
 _RATE_LIMIT: Dict[str, List[float]] = defaultdict(list)
@@ -70,7 +74,7 @@ def _send_max_admin_message(text: str) -> None:
         "Content-Type": "application/json",
     }
     payload = {"text": text}
-    resp = requests.post(url, params=params, headers=headers, json=payload, timeout=12)
+    resp = requests.post(url, params=params, headers=headers, json=payload, timeout=12, verify=VERIFY_SSL)
     if not resp.ok:
         raise RuntimeError(f"MAX API HTTP {resp.status_code}: {resp.text[:200]}")
 
