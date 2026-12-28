@@ -32,7 +32,11 @@ from typing import Dict, List
 import requests
 import urllib3
 
-ALLOWED_ORIGIN = os.getenv("ALLOWED_ORIGIN", "https://ufakvartira.github.io").rstrip("/")
+_raw_origins = os.getenv(
+    "ALLOWED_ORIGIN",
+    "https://app.igosti.ru,https://ufakvartira.github.io,https://igosti.ru",
+)
+ALLOWED_ORIGINS = {o.strip().rstrip("/") for o in _raw_origins.split(",") if o.strip()}
 MAX_BOT_TOKEN = os.getenv("MAX_BOT_TOKEN") or os.getenv("BOT_TOKEN", "")
 MAX_ADMIN_USER_ID = os.getenv("MAX_ADMIN_USER_ID") or os.getenv("ADMIN_USER_ID", "102548514")
 LEAD_PORT = int(os.getenv("LEAD_PORT") or os.getenv("PORT") or "8080")
@@ -124,8 +128,9 @@ class LeadRequestHandler(BaseHTTPRequestHandler):
         print(f"[LEAD] {self.address_string()} - {format % args}", flush=True)
 
     def _set_cors(self, origin: str) -> None:
-        if origin and origin.rstrip("/") == ALLOWED_ORIGIN:
-            self.send_header("Access-Control-Allow-Origin", ALLOWED_ORIGIN)
+        clean = (origin or "").rstrip("/")
+        if clean and clean in ALLOWED_ORIGINS:
+            self.send_header("Access-Control-Allow-Origin", clean)
             self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS, GET")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
@@ -157,7 +162,7 @@ class LeadRequestHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"ok": False, "error": "not_found"}, origin)
             return
 
-        if origin and origin.rstrip("/") != ALLOWED_ORIGIN:
+        if origin and origin.rstrip("/") not in ALLOWED_ORIGINS:
             self._send_json(403, {"ok": False, "error": "forbidden_origin"}, origin)
             return
 
@@ -198,7 +203,7 @@ def start_lead_server(port: int = LEAD_PORT) -> threading.Thread:
     server = ThreadingHTTPServer(("0.0.0.0", port), LeadRequestHandler)
     t = threading.Thread(target=server.serve_forever, name="max-lead-server", daemon=True)
     t.start()
-    print(f"[LEAD] Listening on 0.0.0.0:{port}/lead (origin={ALLOWED_ORIGIN})", flush=True)
+    print(f"[LEAD] Listening on 0.0.0.0:{port}/lead (origins={sorted(ALLOWED_ORIGINS)})", flush=True)
     return t
 
 
