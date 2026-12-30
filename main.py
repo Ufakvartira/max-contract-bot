@@ -100,6 +100,31 @@ APARTMENTS: Dict[str, Dict[str, str]] = {
 BOOKING_SOURCES = ["Авито", "Суточно.ру", "Островок", "Циан", "Напрямую", "Другой сервис"]
 
 
+GUEST_GREETING_GENITIVE = {
+    "1": "Жквартиры",
+    "2": "Жстудии",
+    "3": "Квартиры на Ибрагимова",
+    "4": "Черники",
+    "5": "Оливки",
+}
+
+
+def build_guest_greeting_text(apt_id: str) -> str:
+    apt = APARTMENTS[apt_id]
+    gen = GUEST_GREETING_GENITIVE.get(apt_id, apt["title"])
+    addr = apt["address"].replace("г. Уфа, ", "Уфа, ").replace("д. ", "")
+    ci, co = get_apt_times(apt_id)
+    return (
+        f"Здравствуйте! Спасибо за бронь «{gen}» ({addr}). Заезд с {ci}, выезд до {co}.\n\n"
+        "Для бесконтактного заселения найдите в поиске бот «Гид гостя» "
+        "(договор, оплата, код от замка, видео, Wi-Fi, гид по району):\n"
+        "• MAX: @id771001284350_bot\n"
+        "• Telegram: @igosti_ufa_bot\n\n"
+        f"Нажмите «Начать» / «Запустить» и выберите «{apt['title']}». "
+        "По вопросам пишите в боте или сюда — мы на связи!"
+    )
+
+
 def get_apt_times(apt_id: str) -> tuple[str, str]:
     """Возвращает (checkin_time, checkout_time) для квартиры. Для 156А (4, 5) — 15:00 / 13:00."""
     apt = APARTMENTS.get(str(apt_id), {})
@@ -690,6 +715,7 @@ def build_guest_faq_rows(apt_id: str) -> List[List[Dict[str, str]]]:
         ],
         [
             {"type": "callback", "text": "🛒 Продукты", "payload": f"groceries:view:{apt_id}"},
+            {"type": "link", "text": "💙 VK (−5% бронь)", "url": "https://vk.ru/igosti"},
         ],
         [
             {"type": "link", "text": "⛸ Покататься на коньках", "url": "https://2gis.ru/ufa/search/%D0%9A%D0%B0%D1%82%D0%BA%D0%B8%20%D1%81%20%D0%BF%D1%80%D0%BE%D0%BA%D0%B0%D1%82%D0%BE%D0%BC%20%D0%BA%D0%BE%D0%BD%D1%8C%D0%BA%D0%BE%D0%B2"},
@@ -2082,7 +2108,7 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                 src_hint = f"в сервисе «{src_name}»" if src_name and src_name not in {"Напрямую", "Другой сервис"} else "в сервисе по бронированию"
                 guest_greeting = extract_greeting_name(rec.get("full_name", ""))
                 if not guest_greeting or guest_greeting == "гость":
-                    guest_greeting = ((cb.get("user") or {}).get("first_name") or "").strip() or "Дорогой гость"
+                    guest_greeting = (user.get("first_name") or "").strip() or "Дорогой гость"
                 if str(user_id) in bookings:
                     bookings[str(user_id)]["coupon_issued"] = True
                     save_bookings(bookings)
@@ -2130,12 +2156,13 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                         f"просьба оставить положительный отзыв {src_hint} либо в Яндексе:\n"
                         f"{YANDEX_REVIEWS_URL} 😉👍\n\n"
                         "Заранее благодарю! 🙏\n"
-                        "Чтобы воспользоваться скидкой 10% в следующий раз — просто пришлите этот купон при прямой брони!\n\n"
+                        "Скидка 10% действует как для постоянного гостя (на 2-й и следующие визиты) — просто покажите купон или укажите в заявке, что вы уже жили у нас.\n\n"
                         "🌐 ЗАБРОНИРОВАТЬ НАПРЯМУЮ (без комиссий):\n"
-                        "👉 https://igosti.ru\n"
+                        "👉 https://app.igosti.ru/\n"
                         "📞 Или по телефону: 89273379436 (Владимир)\n\n"
                         "До новых встреч! 🤝"
                     ),
+                    buttons=[[{"type": "link", "text": "🏠 Повторная бронь (−10%)", "url": "https://app.igosti.ru/"}]],
                 )
                 if ADMIN_USER_ID.isdigit():
                     try:
@@ -2964,9 +2991,22 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                     "• /setafisha и /clearafisha — обновить / сбросить текст афиши\n"
                     "• /setsight и /clearsights — добавить / очистить фото достопримечательностей\n"
                     "• /settrash zh|grand|a — загрузить видео мусорных контейнеров\n"
-                    "• /excel — скачать Excel-таблицу со всеми гостями"
+                    "• /excel — скачать Excel-таблицу со всеми гостями\n"
+                    "• /privet1..5 — текст приветствия гостю для копирования (по квартире)"
                 ),
             )
+            return
+
+        if is_admin and text.strip().lower() in {"/privet", "/privet1", "/privet2", "/privet3", "/privet4", "/privet5"}:
+            cmd_p = text.strip().lower()
+            if cmd_p == "/privet":
+                lines_p = ["Отправьте нужную команду, чтобы получить текст для гостя:"]
+                for aid_p, apt_p in APARTMENTS.items():
+                    lines_p.append(f"• /privet{aid_p} — {apt_p['title']}")
+                bot.send_message(user_id=user_id, text="\n".join(lines_p))
+            else:
+                aid_p = cmd_p[-1]
+                bot.send_message(user_id=user_id, text=build_guest_greeting_text(aid_p))
             return
 
         if is_admin and text.strip().lower() == "/excel":
@@ -3480,9 +3520,6 @@ def main() -> None:
     threading.Thread(target=checkout_reminder_loop, args=(bot,), daemon=True).start()
     threading.Thread(target=ttlock_unlock_watcher_loop, args=(bot,), daemon=True).start()
     logger.info("Бот запущен (Long Polling + напоминания о выезде). Ожидание сообщений...")
-
-    from max_lead_endpoint import start_lead_server
-    start_lead_server()
 
     while True:
         try:
