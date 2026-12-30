@@ -1223,7 +1223,7 @@ def build_contract_pdf(data: Dict[str, Any], out_path: Path, signed: bool = Fals
                     "путём передачи данных и нажатия кнопки подтверждения / заселения в Квартиру."
                 ),
                 "4.4. Настоящий договор является акцептом публичной оферты Наймодателя. Наниматель подтверждает "
-                "согласие на обработку персональных данных (ФИО, паспортные данные, фото разворота паспорта, "
+                "согласие на обработку персональных данных (ФИО, серия и номер паспорта, "
                 "контактный телефон) в соответствии с ФЗ № 152-ФЗ «О персональных данных» в целях заключения "
                 "и исполнения договора найма и идентификации при заселении.",
             ],
@@ -1541,7 +1541,7 @@ OFFER_FULL_TEXT = (
     "2. Предмет оферты: заключение договора краткосрочного найма жилого помещения на условиях, "
     "указанных в формируемом договоре (время заезда и выезда указаны в договоре, запрет курения и вечеринок, "
     "режим тишины с 23:00 до 08:00). Акцептом оферты является нажатие кнопки согласия и подписание договора ПЭП в MAX.\n"
-    "3. Персональные данные: ФИО, серия и номер паспорта, фото разворота паспорта, номер телефона, "
+    "3. Персональные данные: ФИО, серия и номер паспорта, номер телефона, "
     "даты заезда/выезда и ID пользователя MAX.\n"
     "4. Цель обработки (ст. 6 и ст. 9 ФЗ № 152-ФЗ): идентификация Нанимателя при заселении, "
     "заключение и исполнение договора краткосрочного найма жилого помещения.\n"
@@ -1562,7 +1562,7 @@ def show_offer_and_consent(bot: MaxBotClient, user_id: int, apt_id: str) -> None
         text=(
             f"Выбрана квартира: {apt['title']} ({apt['address']}).\n\n"
             "Перед заполнением данных подтвердите, пожалуйста, принятие публичной оферты на краткосрочный найм "
-            f"и согласие на обработку персональных данных (ФИО, паспорт, фото паспорта, телефон) оператором "
+            f"и согласие на обработку персональных данных (ФИО, серия и номер паспорта, телефон) оператором "
             f"{LANDLORD['short_name']} (ИНН {LANDLORD['inn']}) в соответствии с ФЗ № 152-ФЗ."
         ),
         buttons=buttons,
@@ -1600,7 +1600,7 @@ def show_confirmation(bot: MaxBotClient, user_id: int, session: Dict[str, Any]) 
         f"• Квартира: {apt['title']} ({apt['address']})\n"
         f"• ФИО гостя: {session['full_name']}\n"
         f"• Паспорт: {session.get('passport', '—')}\n"
-        f"• Фото паспорта: {'прикреплено' if session.get('passport_photo_token') else 'не прикреплено'}\n"
+        f"• Ваучер брони: {'бронь напрямую' if session.get('direct_booking') else ('прикреплён' if session.get('passport_photo_token') else 'не прикреплён')}\n"
         f"• Дата заезда: {session['checkin_date']} (с {get_apt_times(session['apt_id'])[0]})\n"
         f"• Дата выезда: {session['checkout_date']} (до {get_apt_times(session['apt_id'])[1]})\n"
         f"• Сервис бронирования: {session['booking_source']}\n"
@@ -1633,7 +1633,7 @@ def show_edit_menu(bot: MaxBotClient, user_id: int) -> None:
         ],
         [
             {"type": "callback", "text": "Сервис", "payload": "edit:booking_source"},
-            {"type": "callback", "text": "Фото паспорта", "payload": "edit:passport_photo"},
+            {"type": "callback", "text": "Ваучер брони", "payload": "edit:passport_photo"},
         ],
         [{"type": "callback", "text": "E-mail", "payload": "edit:email"}],
         [{"type": "callback", "text": "Назад к проверке", "payload": "edit:back"}],
@@ -1731,7 +1731,7 @@ def complete_signature(bot: MaxBotClient, user_id: int, session: Dict[str, Any],
             if session.get("passport_photo_token"):
                 bot.send_message(
                     user_id=int(ADMIN_USER_ID),
-                    text=f"Фото разворота паспорта: {session['full_name']} (паспорт {session.get('passport', '—')})",
+                    text=f"Скриншот ваучера брони: {session['full_name']}",
                     file_token=session["passport_photo_token"],
                     media_type=session.get("passport_photo_type", "image"),
                 )
@@ -1747,6 +1747,7 @@ def complete_signature(bot: MaxBotClient, user_id: int, session: Dict[str, Any],
     PENDING_APPROVALS[user_id] = {
         "apt_id": session["apt_id"],
         "full_name": session["full_name"],
+        "passport": session.get("passport", ""),
         "phone": phone,
         "checkin_date": session["checkin_date"],
         "checkout_date": session["checkout_date"],
@@ -2759,6 +2760,21 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                 except Exception as exc:
                     bot.send_message(user_id=user_id, text=f"Не удалось отправить таблицу: {exc}")
             return
+        elif payload == "guest:direct_booking":
+            session = USER_SESSIONS.get(user_id)
+            if not session:
+                bot.send_message(user_id=user_id, text="Сессия не найдена. Начните оформление командой /start.")
+                return
+            session["direct_booking"] = True
+            session.pop("passport_photo_token", None)
+            session.pop("passport_photo_type", None)
+            if session.get("edit_mode"):
+                session["edit_mode"] = False
+                show_confirmation(bot, user_id, session)
+            else:
+                session["step"] = "checkin_date"
+                bot.send_message(user_id=user_id, text="Отлично, отмечено: бронь напрямую.\n\nШаг 4 из 8. Укажите дату заезда (например: 15.12.2026):")
+            return
         elif payload == "admin:cancel_link":
             ADMIN_LINK_REPLY.pop(user_id, None)
             bot.send_message(user_id=user_id, text="Отправка ссылки отменена.")
@@ -2806,7 +2822,8 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                 session["step"] = "passport_photo"
                 bot.send_message(
                     user_id=user_id,
-                    text="Пришлите новое фото разворота паспорта (страница с фотографией и данными):",
+                    text="Пришлите скриншот ваучера бронирования с сервиса или нажмите «🤝 Бронь напрямую»:",
+                    buttons=[[{"type": "callback", "text": "🤝 Бронь напрямую", "payload": "guest:direct_booking"}]],
                 )
             elif field == "checkin_date":
                 session["step"] = "checkin_date"
@@ -3514,9 +3531,11 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                 bot.send_message(
                     user_id=user_id,
                     text=(
-                        "Шаг 3 из 8. Пришлите, пожалуйста, фото разворота паспорта "
-                        "(страницы с фотографией и основными данными) для подтверждения личности при заселении:"
+                        "Шаг 3 из 8. Пришлите, пожалуйста, скриншот ваучера бронирования с сервиса "
+                        "(Авито, Суточно, Островок и т.п.).\n"
+                        "Если бронировали напрямую — нажмите кнопку ниже:"
                     ),
+                    buttons=[[{"type": "callback", "text": "🤝 Бронь напрямую", "payload": "guest:direct_booking"}]],
                 )
 
         elif step == "passport_photo":
@@ -3524,7 +3543,7 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
             if not media_att:
                 bot.send_message(
                     user_id=user_id,
-                    text="Пожалуйста, прикрепите именно фотографию (или скан-файл) разворота паспорта через значок скрепки/камеры.",
+                    text="Прикрепите скриншот ваучера бронирования (фото или файл) либо нажмите кнопку «🤝 Бронь напрямую».",
                 )
                 return
             token = (media_att.get("payload") or {}).get("token")
@@ -3533,6 +3552,7 @@ def handle_update(bot: MaxBotClient, upd: Dict[str, Any]) -> None:
                 return
             session["passport_photo_token"] = token
             session["passport_photo_type"] = media_att["type"]
+            session["direct_booking"] = False
             if is_edit:
                 show_confirmation(bot, user_id, session)
             else:
@@ -4541,6 +4561,7 @@ def _sample_reporting_data(apt_id: str = "3") -> Dict[str, Any]:
     return {
         "apt_id": aid,
         "full_name": "Симоненко Дмитрий Алексеевич",
+        "passport": "8012 345678",
         "phone": "+7 (999) 123-45-67",
         "email": "test@igosti.ru",
         "checkin_date": "20.09.2026",
