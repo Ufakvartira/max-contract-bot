@@ -2844,6 +2844,59 @@ def handle_update(bot: TelegramBotClient, upd: Dict[str, Any]) -> None:
                 except Exception as exc:
                     bot.send_message(user_id=user_id, text=f"Не удалось удалить код: {exc}")
             return
+        elif payload.startswith("guest:co_plan:"):
+            parts_cp = payload.split(":")
+            if len(parts_cp) >= 4:
+                choice = parts_cp[2].strip()
+                apt_id_cp = parts_cp[3].strip()
+                co_t, half_t = _get_late_checkout_cutoff(apt_id_cp)
+                apt_title_cp = APARTMENTS.get(apt_id_cp, {}).get("title", "квартиры")
+                bookings = load_bookings()
+                rec = bookings.get(str(user_id)) or APPROVED_GUESTS.get(user_id) or {}
+                guest_name_cp = rec.get("full_name", f"user_id={user_id}")
+                guest_phone_cp = rec.get("phone", "—")
+                co_date_cp = rec.get("checkout_date", "завтра")
+
+                labels = {
+                    "ontime": (
+                        f"Выезд по правилам до {co_t}",
+                        f"Спасибо! Зафиксировали, что вы выедете по правилам до {co_t}. Хорошей дороги! 🙏",
+                    ),
+                    "half": (
+                        f"Поздний выезд до {half_t} (оплата как за полсуток)",
+                        f"Запрос на поздний выезд до {half_t} (оплата как за полсуток) передан администратору! Мы скоро подтвердим возможность.",
+                    ),
+                    "full": (
+                        f"Поздний выезд после {half_t} (оплата как за сутки)",
+                        f"Запрос на поздний выезд после {half_t} (оплата как за сутки) передан администратору! Мы скоро подтвердим возможность.",
+                    ),
+                    "extend": (
+                        "Продление проживания на сутки и более",
+                        "Запрос на продление проживания передан администратору! Мы скоро проверим свободные даты и напишем вам.",
+                    ),
+                }
+                admin_label, guest_reply = labels.get(choice, ("Неизвестный выбор", "Принято!"))
+                if str(user_id) in bookings:
+                    bookings[str(user_id)]["checkout_plan"] = choice
+                    bookings[str(user_id)]["checkout_plan_label"] = admin_label
+                    bookings[str(user_id)]["checkout_plan_at"] = datetime.now(UFA_TZ).strftime("%d.%m.%Y %H:%M")
+                    save_bookings(bookings)
+                bot.send_message(user_id=user_id, text=guest_reply)
+                if ADMIN_USER_ID.isdigit():
+                    admin_msg = (
+                        f"📋 План выезда гостя:\n"
+                        f"• Квартира: {apt_title_cp}\n"
+                        f"• Гость: {guest_name_cp}\n"
+                        f"• Телефон: {guest_phone_cp}\n"
+                        f"• Дата выезда: {co_date_cp}\n"
+                        f"• Выбор: {admin_label}"
+                    )
+                    try:
+                        bot.send_message(user_id=int(ADMIN_USER_ID), text=admin_msg)
+                        notify_admin_max(admin_msg)
+                    except Exception as exc:
+                        logger.warning("Не удалось отправить план выезда админу: %s", exc)
+            return
         elif payload == "admin:cancel_link":
             ADMIN_LINK_REPLY.pop(user_id, None)
             bot.send_message(user_id=user_id, text="Отправка ссылки отменена.")
@@ -4739,6 +4792,30 @@ def send_reporting_docs_bundle(bot: TelegramBotClient, target_user_id: int, data
     return bundle
 
 
+def _send_trash_video_reminder(bot: TelegramBotClient, guest_id: int, apt_id: str, caption_text: str) -> None:
+    """Отправляет видео расположения мусорных контейнеров (если загружено) для квартиры."""
+    grp = TRASH_GROUP_BY_APT.get(apt_id, "")
+    trash_fid = load_trash_videos().get(grp, "")
+    if trash_fid:
+        try:
+            bot.send_video(user_id=guest_id, file_id=trash_fid, caption=caption_text)
+            return
+        except Exception as exc:
+            logger.warning("Не удалось отправить видео мусорных контейнеров %s: %s", guest_id, exc)
+    bot.send_message(user_id=guest_id, text=caption_text)
+
+
+def _get_late_checkout_cutoff(apt_id: str) -> tuple[str, str]:
+    """Возвращает (стандартное время выезда, граница полусуток): 12:00->15:00, 13:00->16:00."""
+    _, co_t = get_apt_times(apt_id)
+    try:
+        co_h, co_m = map(int, co_t.split(":"))
+    except Exception:
+        co_h, co_m = 12, 0
+    half_h = (co_h + 3) % 24
+    return co_t, f"{half_h:02d}:{co_m:02d}"
+
+
 def checkout_reminder_loop(bot: TelegramBotClient) -> None:
     try:
         rem_h, rem_m = map(int, CHECKOUT_REMINDER_TIME.split(":"))
@@ -4812,6 +4889,62 @@ def checkout_reminder_loop(bot: TelegramBotClient) -> None:
                         except Exception as exc:
                             logger.warning("Не удалось отправить запрос оценки гостю %s: %s", guest_id, exc)
                     continue
+
+                # Напоминание о мусорных контейнерах + продление / поздний выезд накануне выезда (в 19:00 по Уфе)
+                ci_dt_r = _parse_ru_date(rec.get("checkin_date", ""))
+                co_dt_r = _parse_ru_date(rec.get("checkout_date", ""))
+                today_date_r = now_ufa.date()
+                if co_dt_r and now_minutes >= 19 * 60:
+                    eve_date_r = co_dt_r.date() - timedelta(days=1)
+                    apt_id_r = rec.get("apt_id", "")
+                    apt_title_r = APARTMENTS.get(apt_id_r, {}).get("title", "квартиры")
+                    greeting_r = extract_greeting_name(rec.get("full_name", ""))
+                    gid_r = int(guest_id_str)
+                    # 1) Накануне выезда (работает для ВСЕХ броней — включая ранний выезд в 5 утра!)
+                    if today_date_r == eve_date_r and not rec.get("eve_reminder_sent"):
+                        co_t_r, half_t_r = _get_late_checkout_cutoff(apt_id_r)
+                        try:
+                            _send_trash_video_reminder(
+                                bot,
+                                gid_r,
+                                apt_id_r,
+                                "🗑 Видео: где находятся мусорные контейнеры (если планируете ранний выезд — можно вынести с вечера или по пути утром).",
+                            )
+                            bot.send_message(
+                                user_id=gid_r,
+                                text=(
+                                    f"Добрый вечер, {greeting_r}! Напоминаем, что завтра выезд из «{apt_title_r}» до {co_t_r}.\n\n"
+                                    f"Подскажите, пожалуйста, ваши планы на завтра 👇\n"
+                                    f"• Поздний выезд до {half_t_r} — оплата как за полсуток\n"
+                                    f"• Поздний выезд после {half_t_r} — оплата как за сутки"
+                                ),
+                                buttons=[
+                                    [{"type": "callback", "text": f"✅ Выеду по правилам до {co_t_r}", "payload": f"guest:co_plan:ontime:{apt_id_r}"}],
+                                    [{"type": "callback", "text": f"⏰ Поздний выезд до {half_t_r} (½ сут.)", "payload": f"guest:co_plan:half:{apt_id_r}"}],
+                                    [{"type": "callback", "text": f"🌙 Поздний выезд после {half_t_r} (1 сут.)", "payload": f"guest:co_plan:full:{apt_id_r}"}],
+                                    [{"type": "callback", "text": "➕ Продлить проживание на сутки+", "payload": f"guest:co_plan:extend:{apt_id_r}"}],
+                                ],
+                            )
+                            rec["eve_reminder_sent"] = True
+                            rec["trash_mid_sent"] = True
+                            changed = True
+                        except Exception as exc:
+                            logger.warning("Не удалось отправить вечернее напоминание гостю %s: %s", gid_r, exc)
+                    # 2) Доп. напоминание о мусоре на 2-й день (если заезд от 2+ суток и это не тот же вечер, что накануне выезда)
+                    elif ci_dt_r and (co_dt_r.date() - ci_dt_r.date()).days >= 2:
+                        day2_date_r = ci_dt_r.date() + timedelta(days=1)
+                        if today_date_r == day2_date_r and day2_date_r < eve_date_r and not rec.get("trash_mid_sent"):
+                            try:
+                                _send_trash_video_reminder(
+                                    bot,
+                                    gid_r,
+                                    apt_id_r,
+                                    f"Добрый вечер, {greeting_r}! На всякий случай оставляем видео, где находятся мусорные контейнеры для «{apt_title_r}» — удобно, если понадобится вынести мусор во время проживания 🙂",
+                                )
+                                rec["trash_mid_sent"] = True
+                                changed = True
+                            except Exception as exc:
+                                logger.warning("Не удалось отправить доп. напоминание о мусоре %s: %s", gid_r, exc)
 
                 if rec.get("checkout_date") != today_str:
                     continue
